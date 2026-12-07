@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Command, Response, Target};
@@ -318,6 +319,12 @@ impl Backend {
                     true => self.best_trackers(false).map(|b| b.into_iter().map(|t| t.url).collect()).unwrap_or_default(),
                     false => Vec::new(),
                 };
+                // A folder named from a socket or the dialog may start with ~ and may not exist yet.
+                let dir = dir.as_deref().map(expand_home);
+                if let Some(d) = &dir {
+                    std::fs::create_dir_all(d).with_context(|| format!("cannot create {}", d.display()))?;
+                }
+                let dir = dir.map(|d| d.display().to_string());
                 let id = self.engine.add(source, *paused, dir.as_deref(), &extra)?;
                 if let Some(cat) = category
                     && let Some(t) = torrents().into_iter().find(|t| t.id == id)

@@ -218,6 +218,40 @@ fn the_add_dialog_offers_the_trash_only_for_a_torrent_file() {
 }
 
 #[test]
+fn the_add_dialog_saves_to_the_folder_it_names() {
+    let root = std::env::temp_dir().join(format!("torrz-test-add-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut rt = runtime();
+    click(&mut rt, "torrz ui dialog add");
+    let Dialog::Add { dir, .. } = &rt.state.dialog else { panic!("the add dialog is open") };
+    assert_eq!(dir.text, rt.state.snap.session.download_dir, "it starts on the session's folder");
+    run(&mut rt, Command::Ui(Ui::Field { name: "source".into(), value: "magnet:?xt=urn:btih:abc&dn=Elsewhere".into() }));
+
+    // A file is not a folder, and the dialog stays open to fix it.
+    let file = root.join("a-file");
+    std::fs::write(&file, b"").unwrap();
+    run(&mut rt, Command::Ui(Ui::Field { name: "dir".into(), value: file.display().to_string() }));
+    click(&mut rt, "torrz ui confirm");
+    assert!(matches!(rt.state.dialog, Dialog::Add { .. }), "a bad folder keeps the dialog open");
+
+    // A folder that isn't there yet is made.
+    let target = root.join("new folder");
+    run(&mut rt, Command::Ui(Ui::Field { name: "dir".into(), value: target.display().to_string() }));
+    click(&mut rt, "torrz ui confirm");
+    assert!(matches!(rt.state.dialog, Dialog::None));
+    assert!(target.is_dir());
+    let added = rt.state.snap.torrents.last().expect("a torrent");
+    assert_eq!((added.name.as_str(), added.save_path.as_str()), ("Elsewhere", target.display().to_string().as_str()));
+
+    // The next add dialog starts where this one saved.
+    click(&mut rt, "torrz ui dialog add");
+    let Dialog::Add { dir, .. } = &rt.state.dialog else { panic!("the add dialog is open") };
+    assert_eq!(dir.text, target.display().to_string());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn the_watch_dialog_sets_the_folder_and_the_status_bar_shows_it() {
     let dir = std::env::temp_dir().join(format!("torrz-test-watch-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

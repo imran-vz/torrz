@@ -257,8 +257,9 @@ impl IconStyle {
 #[allow(clippy::large_enum_variant)]
 pub enum Dialog {
     None,
-    /// `trash` applies only when `source` is a .torrent file.
-    Add { source: TextEdit, paused: bool, trash: bool },
+    /// `trash` applies only when `source` is a .torrent file. An empty `dir` saves to the
+    /// session's download folder.
+    Add { source: TextEdit, dir: TextEdit, paused: bool, trash: bool },
     Remove { ids: Vec<u64>, delete_files: bool },
     Limits { down: TextEdit, up: TextEdit },
     /// An empty `dir` stops watching.
@@ -342,6 +343,9 @@ pub struct State {
     pub magnet_default: Option<bool>,
     /// The add dialog's last "move to the Trash" choice, which the next one starts with.
     pub trash_added: bool,
+    /// The folder the last add dialog saved to, which the next one starts with; `None` for the
+    /// session's download folder.
+    pub add_dir: Option<String>,
     /// The inspected torrent's piece map one snapshot ago, and a count of the snapshots that
     /// changed it: the Pieces tab flashes what arrived in between.
     pub pieces_before: Vec<u8>,
@@ -375,6 +379,7 @@ impl State {
             icon: IconStyle::Auto,
             magnet_default: crate::handler::magnet_is_default(),
             trash_added: false,
+            add_dir: None,
             pieces_before: Vec::new(),
             pieces_generation: 0,
         };
@@ -533,7 +538,7 @@ impl State {
             "inspector": self.inspector_open,
             "dialog": match &self.dialog {
                 Dialog::None => json!(null),
-                Dialog::Add { source, paused, trash } => json!({ "name": "add", "source": source.text, "paused": paused, "trash": trash }),
+                Dialog::Add { source, dir, paused, trash } => json!({ "name": "add", "source": source.text, "dir": dir.text, "paused": paused, "trash": trash }),
                 Dialog::Remove { ids, delete_files } => json!({ "name": "remove", "ids": ids, "delete-files": delete_files }),
                 Dialog::Limits { down, up } => json!({ "name": "limits", "down": down.text, "up": up.text }),
                 Dialog::Watch { dir, trash } => json!({ "name": "watch", "dir": dir.text, "trash": trash }),
@@ -805,7 +810,8 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
                     tx.focus_when_shown("dialog-source", false);
                     // Another app may have taken magnet links since; the dialog offers them back.
                     s.magnet_default = crate::handler::magnet_is_default();
-                    Dialog::Add { source: TextEdit::new(""), paused: false, trash: s.trash_added }
+                    let dir = s.add_dir.clone().unwrap_or_else(|| s.snap.session.download_dir.clone());
+                    Dialog::Add { source: TextEdit::new(""), dir: TextEdit::new(dir), paused: false, trash: s.trash_added }
                 }
                 "remove" => {
                     anyhow::ensure!(!s.selected.is_empty(), "select a torrent to remove first");
@@ -835,6 +841,7 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
                 (Dialog::Add { source, .. }, "source") => source.replace_text(value.clone()),
                 (Dialog::Add { paused, .. }, "paused") => *paused = truthy()?,
                 (Dialog::Add { trash, .. }, "trash") => *trash = truthy()?,
+                (Dialog::Add { dir, .. }, "dir") => dir.replace_text(value.clone()),
                 (Dialog::Watch { dir, .. }, "dir") => dir.replace_text(value.clone()),
                 (Dialog::Watch { trash, .. }, "trash") => *trash = truthy()?,
                 (Dialog::Remove { delete_files, .. }, "delete-files") => *delete_files = truthy()?,
@@ -848,14 +855,24 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
         Ui::Confirm => {
             let cmd = match &s.dialog {
                 Dialog::None => anyhow::bail!("no dialog is open"),
-                Dialog::Add { source, paused, trash } => {
+                Dialog::Add { source, dir, paused, trash } => {
                     anyhow::ensure!(!source.text.trim().is_empty(), "paste a magnet link or choose a .torrent file first");
+                    // The session's own folder goes as no folder, so the command reads as a plain add.
+                    let d = dir.text.trim();
+                    let dir = (!d.is_empty() && d != s.snap.session.download_dir).then(|| expand_home(d));
+                    // Refuse here so the dialog stays open on a typo. A folder that isn't there yet is made.
+                    if let Some(p) = &dir {
+                        anyhow::ensure!(p.is_absolute(), "{d} is not a full path: start it with / or ~/");
+                        anyhow::ensure!(!p.exists() || p.is_dir(), "{d} is not a folder");
+                    }
+                    let dir = dir.map(|p| p.display().to_string());
+                    s.add_dir = dir.clone();
                     // The box shows only for a .torrent file; a link has nothing to trash.
                     let file = is_torrent_file(&source.text);
                     if file {
                         s.trash_added = *trash;
                     }
-                    Command::Add { source: source.text.trim().to_owned(), paused: *paused, dir: None, category: None, trash: file && *trash }
+                    Command::Add { source: source.text.trim().to_owned(), paused: *paused, dir, category: None, trash: file && *trash }
                 }
                 Dialog::Remove { ids, delete_files } => Command::Remove { targets: ids.iter().map(|i| i.to_string()).collect(), delete_files: *delete_files },
                 Dialog::Limits { down, up } => {

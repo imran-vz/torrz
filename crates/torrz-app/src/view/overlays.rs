@@ -1,6 +1,7 @@
 //! What floats over the window: the ⌘K palette, the dialogs and the toast.
 
 use rune::{El, FileDialogOptions, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text, text_input};
+use torrz_core::backend::expand_home;
 use torrz_core::{Command, Ui};
 
 use super::{act, ui};
@@ -185,7 +186,7 @@ pub fn dialog(s: &State) -> El {
     let onoff = |v: bool| if v { "on" } else { "off" }.to_owned();
     let (title, body, confirm): (String, El, El) = match &s.dialog {
         Dialog::None => return el(),
-        Dialog::Add { source, paused, trash } => {
+        Dialog::Add { source, dir, paused, trash } => {
             let mut body = col()
                 .w_full()
                 .gap(12.0)
@@ -210,11 +211,35 @@ pub fn dialog(s: &State) -> El {
                             });
                         })),
                 )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text("Save to").font(t::BODY).color(t::TEXT_2))
+                        .child(field("dialog-dir", dir, &s.snap.session.download_dir, "Save to folder", |s| match &mut s.dialog {
+                            Dialog::Add { dir, .. } => dir,
+                            _ => &mut s.scratch,
+                        }).grow(1.0).min_w(0.0))
+                        .child(side_button("choose-folder", "Choose Folder…", |s: &mut State, tx: &mut Tx| {
+                            // The picker opens on the folder in the box when there is one.
+                            let start = match &s.dialog {
+                                Dialog::Add { dir, .. } => Some(expand_home(dir.text.trim())).filter(|p| p.is_dir()),
+                                _ => None,
+                            };
+                            tx.open_folder(FileDialogOptions { title: "Choose where to save".into(), directory: start, ..Default::default() }, |s: &mut State, result, tx| match result {
+                                Ok(Some(path)) => {
+                                    run(s, Ui::Field { name: "dir".into(), value: path.display().to_string() }, tx);
+                                }
+                                Ok(None) => {}
+                                Err(e) => s.say(&format!("Couldn't open the folder picker: {e}"), false, tx),
+                            });
+                        })),
+                )
                 .child(checkbox("Add paused", *paused, ui(Ui::Field { name: "paused".into(), value: onoff(!*paused) })));
             if is_torrent_file(&source.text) {
                 body = body.child(checkbox("Move the .torrent file to the Trash", *trash, ui(Ui::Field { name: "trash".into(), value: onoff(!*trash) })));
             }
-            body = body.child(text(format!("Saves to {}", s.snap.session.download_dir)).font(t::SMALL).color(t::FAINT));
             if s.magnet_default == Some(false) {
                 body = body.child(
                     row()

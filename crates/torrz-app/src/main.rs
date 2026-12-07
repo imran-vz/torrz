@@ -40,7 +40,7 @@ pub fn spec() -> AppSpec<State> {
                 scene_select(s);
                 s.palette = Some(state::Palette { query: rune::TextEdit::new("pause"), index: 0 });
             }),
-            ("add", |s| s.dialog = state::Dialog::Add { source: rune::TextEdit::new(""), paused: false, trash: false }),
+            ("add", |s| s.dialog = state::Dialog::Add { source: rune::TextEdit::new(""), dir: rune::TextEdit::new("~/Downloads"), paused: false, trash: false }),
             ("watch", |s| s.dialog = state::Dialog::Watch { dir: rune::TextEdit::new("~/Downloads"), trash: true }),
             ("files", |s| {
                 scene_select(s);

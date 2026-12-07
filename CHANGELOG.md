@@ -18,6 +18,8 @@ All notable changes to Torrz are recorded here. The format follows
 - `torrz ui default-app`: ask macOS to open magnet links with Torrz.
 - A watched folder (`torrz watch`) that adds each `.torrent` file that lands in it.
 - "Move the .torrent file to the Trash" when adding a file (`torrz add --trash`).
+- A "Save to" folder in the Add Torrent dialog, with a folder picker; the next add starts in
+  the folder the last one used (`torrz add --dir`, `torrz ui field dir`).
 - A right-click menu on torrent rows: resume, pause, show files, reveal, copy name, hash or
   magnet link, category, add best trackers, remove.
 - Best public trackers from newTrackon, probed from your machine and ranked by speed
