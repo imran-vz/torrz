@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, AddTorrentOptions, Api, ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState};
+use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState};
 
 use super::Engine;
 use crate::model::{Detail, FileEntry, Peer, SessionStats, Snapshot, Torrent, TorrentState, bucket_pieces};
@@ -219,7 +219,7 @@ impl Engine for RqbitEngine {
     fn add(&self, source: &str, paused: bool, dir: Option<&str>, trackers: &[String]) -> anyhow::Result<u64> {
         let source = source.trim();
         anyhow::ensure!(!source.is_empty(), "nothing to add: give a magnet link, a URL or a .torrent file");
-        let mut opts = AddTorrentOptions { paused, overwrite: true, output_folder: dir.map(str::to_owned), ..Default::default() };
+        let mut trackers_opt = None;
         let add = match AddTorrent::from_cli_argument(source)? {
             // librqbit reads a magnet's trackers from the link alone. A private torrent rarely
             // comes as a magnet; one whose tracker carries a passkey is left as it is.
@@ -229,7 +229,7 @@ impl Engine for RqbitEngine {
             AddTorrent::TorrentFileBytes(bytes) => {
                 let private = librqbit::torrent_from_bytes(&bytes).map(|t| t.info.data.private).unwrap_or(true);
                 if !private && !trackers.is_empty() {
-                    opts.trackers = Some(trackers.to_vec());
+                    trackers_opt = Some(trackers.to_vec());
                 }
                 AddTorrent::TorrentFileBytes(bytes)
             }
@@ -237,8 +237,29 @@ impl Engine for RqbitEngine {
             // here: it keeps its own trackers.
             other => other,
         };
-        let r = self.rt.block_on(self.api.api_add_torrent(add, Some(opts))).map_err(err)?;
-        r.id.map(|i| i as u64).context("the torrent was listed but not added")
+        let opts = || AddTorrentOptions { paused, overwrite: true, trackers: trackers_opt.clone(), ..Default::default() };
+        let added = |add, o| -> anyhow::Result<u64> {
+            let r = self.rt.block_on(self.api.api_add_torrent(add, Some(o))).map_err(err)?;
+            r.id.map(|i| i as u64).context("the torrent was listed but not added")
+        };
+        let Some(dir) = dir else { return added(add, opts()) };
+
+        // librqbit puts a torrent of several files in a folder of its own only in the session's
+        // folder; a chosen folder gets the files loose. To match, the torrent is listed first (a
+        // magnet's metadata is fetched now, as adding it would anyway), then added from its bytes,
+        // which carry the magnet's trackers, into <dir>/<name>.
+        let listed = self.rt.block_on(self.api.session().add_torrent(add, Some(AddTorrentOptions { list_only: true, ..opts() })))?;
+        let l = match listed {
+            AddTorrentResponse::ListOnly(l) => l,
+            AddTorrentResponse::AlreadyManaged(id, _) | AddTorrentResponse::Added(id, _) => return Ok(id as u64),
+        };
+        let folder = match l.info.iter_file_details().nth(1) {
+            Some(_) => std::path::Path::new(dir).join(own_folder(l.info.name().as_deref(), &l.info_hash.as_string())),
+            None => dir.into(),
+        };
+        // A magnet's extra trackers are in its bytes by now; a file's come again through `opts`.
+        let o = AddTorrentOptions { output_folder: Some(folder.display().to_string()), initial_peers: Some(l.seen_peers), only_files: l.only_files, ..opts() };
+        added(AddTorrent::TorrentFileBytes(l.torrent_bytes), o)
     }
 
     fn add_trackers(&self, id: u64, extra: &[String]) -> anyhow::Result<(u64, usize)> {
@@ -314,6 +335,15 @@ impl Engine for RqbitEngine {
 }
 
 /// The `tr` parameters of a magnet link.
+/// The folder a torrent of several files gets inside a chosen one: its own name, as librqbit
+/// names it in the session's folder, or its info hash when the name would climb out.
+fn own_folder(name: Option<&str>, hash: &str) -> String {
+    match name {
+        Some(n) if std::path::Path::new(n).components().all(|c| matches!(c, std::path::Component::Normal(_))) => n.to_owned(),
+        _ => hash.to_owned(),
+    }
+}
+
 fn magnet_tracker_urls(magnet: &str) -> Vec<String> {
     let query = magnet.split_once('?').map(|(_, q)| q).unwrap_or("");
     url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == "tr").map(|(_, v)| v.into_owned()).collect()
@@ -361,6 +391,43 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(60), "#{id} never finished checking");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A real librqbit session (it binds a port): `cargo test -p torrz-core chosen_folder -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_chosen_folder_gets_a_folder_per_torrent_of_several_files() {
+        let root = std::env::temp_dir().join(format!("torrz-rqbit-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src").join("Some Album");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("one.flac"), vec![1u8; 300 << 10]).unwrap();
+        std::fs::write(src.join("two.flac"), vec![2u8; 300 << 10]).unwrap();
+        let single = root.join("src").join("film.mkv");
+        std::fs::write(&single, vec![3u8; 300 << 10]).unwrap();
+        let e = RqbitEngine::start(RqbitOptions { download_dir: root.join("dl"), state_dir: root.join("state"), listen_port: 0, dht: false }).unwrap();
+        let make = |path: &std::path::Path, out: &str| {
+            let t = e
+                .rt
+                .block_on(async {
+                    let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+                    librqbit::create_torrent(path, librqbit::CreateTorrentOptions { name: None, trackers: vec![], piece_length: Some(256 << 10) }, &spawner).await
+                })
+                .unwrap();
+            let f = root.join(out);
+            std::fs::write(&f, t.as_bytes().unwrap()).unwrap();
+            f
+        };
+        let (album, film) = (make(&src, "album.torrent"), make(&single, "film.torrent"));
+        let chosen = root.join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let save_path = |id: u64| e.snapshot(None).torrents.into_iter().find(|t| t.id == id).unwrap().save_path;
+
+        let a = e.add(album.to_str().unwrap(), true, Some(chosen.to_str().unwrap()), &[]).unwrap();
+        assert_eq!(save_path(a), chosen.join("Some Album").display().to_string());
+        let f = e.add(film.to_str().unwrap(), true, Some(chosen.to_str().unwrap()), &[]).unwrap();
+        assert_eq!(save_path(f), chosen.display().to_string(), "a single file goes in the folder itself");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A real librqbit session on a torrent made here (it binds ports and joins the DHT):

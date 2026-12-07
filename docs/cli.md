@@ -105,7 +105,7 @@ magnet links: they contain `&`.
 | Option | Does |
 |---|---|
 | `--paused` | Add it without starting it |
-| `--dir <dir>` | Save it there instead of the download folder |
+| `--dir <dir>` | Save it there instead of the download folder. A torrent of several files gets a folder of its own inside, named after it |
 | `--category <name>` | File it under that category |
 | `--trash` | Move the `.torrent` file to the Trash once it is added. Refused for a magnet link or a URL |
 
