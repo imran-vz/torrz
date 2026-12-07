@@ -3,15 +3,14 @@
 
 use std::collections::VecDeque;
 
-use rune::{El, ScrollSpec, Shape, canvas, col, el, row, text};
+use rune::{Cursor, Drag, El, Phase, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
 use torrz_core::model::{eta, size, speed};
-use torrz_core::{Command, Detail, Peer, Torrent, TorrentState, Ui};
+use torrz_core::{Command, Detail, FileEntry, Peer, Torrent, TorrentState, Ui};
 
 use super::{act, bar_color, ui};
-use crate::state::{HISTORY, Origin, State, Tab};
+use crate::files::{Folder, file_name};
+use crate::state::{HISTORY, INSPECTOR_DEFAULT, Origin, State, Tab, dispatch};
 use crate::theme as t;
-
-pub const HEIGHT: f32 = 244.0;
 const GRAPH_W: f32 = 306.0;
 const GRAPH_H: f32 = 118.0;
 
@@ -164,39 +163,101 @@ fn list_head(cols: &[(&str, Option<f32>, bool)]) -> El {
     h
 }
 
+/// How far each level of the file tree sits in from the one around it.
+const INDENT: f32 = 16.0;
+
+/// A checkbox: ticked (`Some(true)`), empty (`Some(false)`) or, for a folder some of whose files
+/// are skipped, a dash (`None`).
+fn check(state: Option<bool>) -> El {
+    let on = state != Some(false);
+    el().size(13.0, 13.0)
+        .radius(3.5)
+        .center()
+        .fill(if on { t::BLUE } else { t::BLUE.alpha(0.0) })
+        .border(1.2, if on { t::BLUE } else { t::GREY })
+        .children(on.then(|| t::icon(if state.is_some() { t::Icon::Check } else { t::Icon::Dash }, 9.0, t::WHITE)))
+}
+
+/// A row's progress, percentage and size columns.
+fn progress_cells(line: El, pct: f32, bytes: u64, ink: rune::Color, bar: rune::Color) -> El {
+    line.child(el().w(120.0).h(4.0).radius(2.0).fill(t::TRACK).child(el().h(4.0).w_frac(pct).radius(2.0).fill(bar)))
+        .child(row().w(44.0).justify_end().child(text(format!("{:.0}%", (pct * 100.0).floor())).font(t::SMALL).color(ink)))
+        .child(row().w(72.0).justify_end().child(text(size(bytes)).font(t::SMALL).color(ink)))
+}
+
+fn tree_line(depth: usize) -> El {
+    row().w_full().h(26.0).pl(16.0 + depth as f32 * INDENT).pr(16.0).gap(8.0).center_y().hover(t::HOVER)
+}
+
+fn folder_row(tor: &Torrent, f: &Folder, depth: usize, open: bool) -> El {
+    let id = tor.id.to_string();
+    let all = f.included == f.count;
+    // Its box downloads everything in it; on a folder already whole, it skips everything.
+    let cmd = if all { Command::Files { target: id, include: vec![], skip: f.indices() } } else { Command::Files { target: id, include: f.indices(), skip: vec![] } };
+    let state = if all { Some(true) } else if f.included == 0 { Some(false) } else { None };
+    let tick = act(row().size(18.0, 22.0).center().child(check(state)).label(format!("Download everything in {}", f.path)).checked(all), cmd).role("checkbox");
+    // Progress counts the files it will download; a folder skipped whole shows them all, greyed.
+    let (done, total) = if f.included > 0 { (f.included_done, f.included_size) } else { (f.done, f.size) };
+    let pct = if total == 0 { 1.0 } else { (done as f32 / total as f32).min(1.0) };
+    let ink = if f.included > 0 { t::TEXT_2 } else { t::FAINT };
+    let count = if f.count == 1 {
+        "1 file".to_owned()
+    } else if all || f.included == 0 {
+        format!("{} files", f.count)
+    } else {
+        format!("{} of {} files", f.included, f.count)
+    };
+    let chevron = row().key("chevron").size(12.0, 12.0).center().rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 }).child(t::icon(t::Icon::Chevron, 12.0, t::MUTED));
+    let line = tree_line(depth)
+        .child(chevron)
+        .child(tick)
+        .child(t::icon(t::Icon::Folder, 14.0, if f.included > 0 { t::BLUE_TEXT } else { t::FAINT }))
+        .child(row().grow(1.0).min_w(0.0).gap(8.0).center_y().child(text(f.name.clone()).font(t::BODY_M).color(ink).truncate()).child(text(count).font(t::SMALL).color(t::FAINT)));
+    let line = progress_cells(line, pct, f.size, ink, if f.included > 0 { bar_color(tor.state) } else { t::GREY }).label(format!("{} {}", if open { "Fold" } else { "Unfold" }, f.path)).help(f.path.clone());
+    act(line, ui(Ui::Folder { path: f.path.clone(), open: None }))
+}
+
+fn file_row(tor: &Torrent, f: &FileEntry, depth: usize) -> El {
+    let (id, index) = (tor.id.to_string(), f.index);
+    let cmd = if f.included { Command::Files { target: id, include: vec![], skip: vec![index] } } else { Command::Files { target: id, include: vec![index], skip: vec![] } };
+    let pct = if f.size == 0 { 1.0 } else { (f.done as f32 / f.size as f32).min(1.0) };
+    let ink = if f.included { t::TEXT_2 } else { t::FAINT };
+    // The chevron's room, left empty, lines its box up with its folder's.
+    let line = tree_line(depth)
+        .child(el().w(12.0))
+        .child(row().size(18.0, 22.0).center().child(check(Some(f.included))))
+        .child(t::icon(t::Icon::File, 14.0, t::FAINT))
+        .child(text(file_name(f).to_owned()).font(t::BODY).color(ink).grow(1.0).min_w(0.0).truncate());
+    let line = progress_cells(line, pct, f.size, ink, if f.included { bar_color(tor.state) } else { t::GREY }).label(format!("Download {}", f.path)).help(f.path.clone()).checked(f.included);
+    act(line, cmd).role("checkbox")
+}
+
+/// The rows under `f`: its folders, each followed by what it holds when unfolded, then its files.
+fn tree_rows(s: &State, tor: &Torrent, f: &Folder, depth: usize, out: &mut Vec<El>) {
+    let alone = f.opens_alone();
+    for sub in &f.folders {
+        let open = s.folder_open(tor.id, &sub.path, alone);
+        out.push(folder_row(tor, sub, depth, open));
+        if open {
+            tree_rows(s, tor, sub, depth + 1, out);
+        }
+    }
+    for file in &f.files {
+        out.push(file_row(tor, file, depth));
+    }
+}
+
 fn files(s: &State) -> El {
     let Some(tor) = s.inspected() else { return placeholder("Select a torrent to see its files.") };
     let Some(d) = s.snap.detail.as_ref().filter(|d| d.id == tor.id && !d.files.is_empty()) else { return placeholder("Waiting for the file list…") };
-    let mut list = col().w_full();
-    for f in &d.files {
-        let (id, index) = (tor.id.to_string(), f.index);
-        let cmd = if f.included { Command::Files { target: id, include: vec![], skip: vec![index] } } else { Command::Files { target: id, include: vec![index], skip: vec![] } };
-        let check = el()
-            .size(13.0, 13.0)
-            .radius(3.5)
-            .center()
-            .fill(if f.included { t::BLUE } else { t::BLUE.alpha(0.0) })
-            .border(1.2, if f.included { t::BLUE } else { t::GREY })
-            .children(f.included.then(|| t::icon(t::Icon::Check, 9.0, t::WHITE)));
-        let pct = if f.size == 0 { 1.0 } else { (f.done as f32 / f.size as f32).min(1.0) };
-        let ink = if f.included { t::TEXT_2 } else { t::FAINT };
-        let line = row()
-            .w_full()
-            .h(26.0)
-            .px(16.0)
-            .gap(12.0)
-            .center_y()
-            .hover(t::HOVER)
-            .child(check)
-            .child(text(f.path.clone()).font(t::BODY).color(ink).grow(1.0).truncate())
-            .child(el().w(120.0).h(4.0).radius(2.0).fill(t::TRACK).child(el().h(4.0).w_frac(pct).radius(2.0).fill(if f.included { bar_color(tor.state) } else { t::GREY })))
-            .child(row().w(44.0).justify_end().child(text(format!("{:.0}%", (pct * 100.0).floor())).font(t::SMALL).color(ink)))
-            .child(row().w(72.0).justify_end().child(text(size(f.size)).font(t::SMALL).color(ink)))
-            .label(format!("Download {}", f.path))
-            .checked(f.included);
-        list = list.child(act(line, cmd).role("checkbox"));
-    }
-    col().w_full().grow(1.0).min_h(0.0).child(list_head(&[("", Some(13.0), false), ("File", None, false), ("Progress", Some(120.0), false), ("", Some(44.0), true), ("Size", Some(72.0), true)])).child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+    let mut rows = Vec::new();
+    tree_rows(s, tor, &Folder::build(&d.files), 0, &mut rows);
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(list_head(&[("Name", None, false), ("Progress", Some(120.0), false), ("", Some(44.0), true), ("Size", Some(72.0), true)]))
+        .child(col().key("file-tree").w_full().children(rows).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 /// The shade of the `rank`th biggest source in the "where it comes from" bar.
@@ -374,5 +435,39 @@ pub fn inspector(s: &State) -> El {
         Tab::Pieces => pieces(s),
         Tab::Log => log(s),
     };
-    col().key("inspector").w_full().h(HEIGHT).fill(t::PANEL).border_sides([1.0, 0.0, 0.0, 0.0], t::EDGE).child(tabs(s)).child(body.key(format!("tab-{}", s.tab.id())))
+    col()
+        .key("inspector")
+        .w_full()
+        .h(s.inspector_height())
+        .fill(t::PANEL)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t::EDGE)
+        .child(tabs(s))
+        .child(body.key(format!("tab-{}", s.tab.id())))
+        .child(resize_handle())
+}
+
+/// A strip over the inspector's top edge: dragging it makes the inspector taller or shorter, and
+/// a double click puts it back to its first height. It follows the pointer and runs
+/// `torrz ui inspector --height N` once, where it comes to rest.
+fn resize_handle() -> El {
+    let set = |s: &mut State, h: f32, tx: &mut Tx| {
+        dispatch(s, ui(Ui::Inspector { open: None, height: Some(h as u32) }), Origin::Ui, tx);
+    };
+    el().key("inspector-resize")
+        .pin(Some(0.0), Some(-3.0), Some(0.0), None)
+        .h(7.0)
+        .cursor(Cursor::ResizeNs)
+        .label("Inspector height")
+        .help("Drag to resize · double-click for the usual height")
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => d.data = s.inspector_height(),
+            Phase::Move => s.inspector_h = s.clamp_inspector(d.data - d.dy),
+            Phase::Up if d.cancelled() => s.inspector_h = d.data,
+            Phase::Up => {
+                if s.inspector_h != d.data {
+                    set(s, s.inspector_h, tx);
+                }
+            }
+        })
+        .on_double_press_tx(move |s: &mut State, tx: &mut Tx| set(s, INSPECTOR_DEFAULT, tx))
 }

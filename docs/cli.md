@@ -271,7 +271,8 @@ lines, the toast, the icon style, and the last twenty log lines.
 |---|---|
 | `torrz ui tab <name>` | Shows an inspector tab: `general`, `files`, `peers`, `trackers`, `pieces` or `log` (and opens the inspector) |
 | `torrz ui sidebar [on\|off]` | Shows, hides or toggles the sidebar |
-| `torrz ui inspector [on\|off]` | Shows, hides or toggles the inspector |
+| `torrz ui inspector [on\|off] [--height N]` | Shows, hides or toggles the inspector. `--height` sets how tall it is in points (dragging its top edge does the same, and Torrz remembers it); given alone, it leaves the inspector shown or hidden |
+| `torrz ui folder <path> [on\|off]` | Unfolds, folds or toggles a folder in the Files tab of the inspected torrent, by its path inside the torrent: `'Season 1'`, `'Season 1/Extras'` |
 | `torrz ui icon <style>` | The Dock icon while Torrz runs: `auto` (follows the system), `light` or `dark` |
 | `torrz ui window <action>` | `show`, `hide` (torrents keep running), `minimize` or `quit` |
 | `torrz ui copy <what> <target>` | Copies a torrent's `name`, `hash` or `magnet` link to the clipboard; `data` is the text |

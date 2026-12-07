@@ -1,7 +1,7 @@
 //! The window's state and the one way it changes: [`dispatch`]. Clicks, keys, palette rows and
 //! `torrz` on the command line all arrive here as a [`Command`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rune::{TextEdit, Tx};
@@ -311,6 +311,12 @@ pub struct Toast {
 
 pub const HISTORY: usize = 90;
 
+/// The inspector's height when it has never been dragged, and the least it and the table above
+/// it can be given.
+pub const INSPECTOR_DEFAULT: f32 = 244.0;
+pub const INSPECTOR_MIN: f32 = 140.0;
+pub const TABLE_MIN: f32 = 120.0;
+
 pub struct State {
     pub backend: Arc<Backend>,
     pub exec: Exec,
@@ -350,6 +356,14 @@ pub struct State {
     /// changed it: the Pieces tab flashes what arrived in between.
     pub pieces_before: Vec<u8>,
     pub pieces_generation: u64,
+    /// The inspector's height in points, as set; the window may show it smaller (see
+    /// [`State::inspector_height`]).
+    pub inspector_h: f32,
+    /// The height of the column the table and inspector share, as last laid out (0 before then).
+    pub main_h: f32,
+    /// Folders in the Files tab folded or unfolded by hand, by torrent and path. The others keep
+    /// how they start (see [`crate::files::Folder::opens_alone`]).
+    pub folders: HashMap<(u64, String), bool>,
 }
 
 impl State {
@@ -382,7 +396,13 @@ impl State {
             add_dir: None,
             pieces_before: Vec::new(),
             pieces_generation: 0,
+            inspector_h: INSPECTOR_DEFAULT,
+            main_h: 0.0,
+            folders: HashMap::new(),
         };
+        if let Some(h) = s.backend.inspector_height() {
+            s.inspector_h = h as f32;
+        }
         s.icon = IconStyle::parse(&s.backend.app_icon()).unwrap_or(IconStyle::Auto);
         let snap = s.backend.snapshot(None);
         s.set_snapshot(snap);
@@ -393,6 +413,39 @@ impl State {
     pub fn inspected(&self) -> Option<&Torrent> {
         let id = *self.selected.last()?;
         self.snap.torrents.iter().find(|t| t.id == id)
+    }
+
+    /// The inspector's height as the window shows it: as set, but leaving the table room.
+    pub fn inspector_height(&self) -> f32 {
+        self.clamp_inspector(self.inspector_h)
+    }
+
+    pub fn clamp_inspector(&self, h: f32) -> f32 {
+        let room = if self.main_h > 0.0 { self.main_h - crate::view::TITLEBAR - crate::view::STATUS_BAR - TABLE_MIN } else { f32::MAX };
+        h.min(room).max(INSPECTOR_MIN).round()
+    }
+
+    /// Whether the inspected torrent's folder at `path` shows what is in it.
+    pub fn folder_open(&self, id: u64, path: &str, starts_open: bool) -> bool {
+        self.folders.get(&(id, path.to_owned())).copied().unwrap_or(starts_open)
+    }
+
+    /// The paths of the inspected torrent's unfolded folders that show, outermost first.
+    pub fn open_folders(&self) -> Vec<String> {
+        fn walk(s: &State, id: u64, f: &crate::files::Folder, out: &mut Vec<String>) {
+            let alone = f.opens_alone();
+            for sub in &f.folders {
+                if s.folder_open(id, &sub.path, alone) {
+                    out.push(sub.path.clone());
+                    walk(s, id, sub, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(d) = self.inspected().and_then(|t| self.snap.detail.as_ref().filter(|d| d.id == t.id)) {
+            walk(self, d.id, &crate::files::Folder::build(&d.files), &mut out);
+        }
+        out
     }
 
     pub fn torrent(&self, id: u64) -> Option<&Torrent> {
@@ -536,6 +589,8 @@ impl State {
             "tab": self.tab.id(),
             "sidebar": self.sidebar_open,
             "inspector": self.inspector_open,
+            "inspector_height": self.inspector_height(),
+            "open_folders": self.open_folders(),
             "dialog": match &self.dialog {
                 Dialog::None => json!(null),
                 Dialog::Add { source, dir, paused, trash } => json!({ "name": "add", "source": source.text, "dir": dir.text, "paused": paused, "trash": trash }),
@@ -632,7 +687,7 @@ pub fn palette_items(s: &State, query: &str) -> Vec<PaletteItem> {
         v.push(item(Icon::Sort, "View", format!("Sort by {}", c.title()), ui(Ui::Sort { column: c.id().into(), desc: None })));
     }
     v.push(item(Icon::Sidebar, "View", format!("{} Sidebar", if s.sidebar_open { "Hide" } else { "Show" }), ui(Ui::Sidebar { open: Some(!s.sidebar_open) })));
-    v.push(item(Icon::Panel, "View", format!("{} Inspector", if s.inspector_open { "Hide" } else { "Show" }), ui(Ui::Inspector { open: Some(!s.inspector_open) })));
+    v.push(item(Icon::Panel, "View", format!("{} Inspector", if s.inspector_open { "Hide" } else { "Show" }), ui(Ui::Inspector { open: Some(!s.inspector_open), height: None })));
     for i in IconStyle::ALL {
         let mark = if s.icon == i { " ✓" } else { "" };
         v.push(item(Icon::Panel, "App Icon", format!("App Icon: {}{mark}", i.title()), ui(Ui::Icon { style: i.id().into() })));
@@ -910,9 +965,33 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
             s.sidebar_open = toggle(s.sidebar_open, open);
             Response::ok(if s.sidebar_open { "sidebar shown" } else { "sidebar hidden" })
         }
-        Ui::Inspector { open } => {
-            s.inspector_open = toggle(s.inspector_open, open);
-            Response::ok(if s.inspector_open { "inspector shown" } else { "inspector hidden" })
+        Ui::Inspector { open, height } => {
+            // A height alone resizes it and leaves it shown or hidden.
+            if open.is_some() || height.is_none() {
+                s.inspector_open = toggle(s.inspector_open, open);
+            }
+            match height {
+                Some(h) => {
+                    s.inspector_h = s.clamp_inspector(h as f32);
+                    s.backend.set_inspector_height(s.inspector_h as u32);
+                    Response::ok(format!("inspector {} pt tall{}", s.inspector_h, if s.inspector_open { "" } else { " (hidden)" }))
+                }
+                None => Response::ok(if s.inspector_open { "inspector shown" } else { "inspector hidden" }),
+            }
+        }
+        Ui::Folder { path, open } => {
+            let id = s.inspected().map(|t| t.id).ok_or_else(|| anyhow::anyhow!("select a torrent first"))?;
+            let path = path.trim_matches('/').to_owned();
+            let starts_open = {
+                let d = s.snap.detail.as_ref().filter(|d| d.id == id && !d.files.is_empty()).ok_or_else(|| anyhow::anyhow!("torrent {id} has no file list yet"))?;
+                let tree = crate::files::Folder::build(&d.files);
+                tree.find(&path).map(|(_, open)| open).ok_or_else(|| anyhow::anyhow!("torrent {id} has no folder {path:?}"))?
+            };
+            let now = toggle(s.folder_open(id, &path, starts_open), open);
+            s.folders.insert((id, path.clone()), now);
+            s.tab = Tab::Files;
+            s.inspector_open = true;
+            Response::ok(format!("{path} {}", if now { "unfolded" } else { "folded" }))
         }
         Ui::Window { action } => {
             match action.to_ascii_lowercase().as_str() {

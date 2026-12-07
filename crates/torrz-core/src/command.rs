@@ -127,6 +127,16 @@ pub enum Ui {
     Inspector {
         #[serde(default)]
         open: Option<bool>,
+        /// Its height in points; the window keeps it between runs.
+        #[serde(default)]
+        height: Option<u32>,
+    },
+    /// Unfolds, folds or toggles a folder in the Files tab of the inspected torrent, named by its
+    /// path inside the torrent (`Season 1`, `Season 1/Extras`).
+    Folder {
+        path: String,
+        #[serde(default)]
+        open: Option<bool>,
     },
     /// `show`, `hide`, `minimize` or `quit`.
     Window { action: String },
@@ -301,7 +311,8 @@ impl Ui {
             Ui::Confirm => "confirm".into(),
             Ui::Cancel => "cancel".into(),
             Ui::Sidebar { open } => format!("sidebar{}", on_off(*open)),
-            Ui::Inspector { open } => format!("inspector{}", on_off(*open)),
+            Ui::Inspector { open, height } => format!("inspector{}{}", on_off(*open), height.map(|h| format!(" --height {h}")).unwrap_or_default()),
+            Ui::Folder { path, open } => format!("folder {}{}", quote(path), on_off(*open)),
             Ui::Window { action } => format!("window {}", quote(action)),
             Ui::Icon { style } => format!("icon {}", quote(style)),
             Ui::DefaultApp => "default-app".into(),

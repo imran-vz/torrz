@@ -118,6 +118,9 @@ pub enum Icon {
     Command,
     Power,
     Sort,
+    Chevron,
+    File,
+    Dash,
 }
 
 impl Icon {
@@ -142,6 +145,9 @@ impl Icon {
             Icon::Panel => &["M2.5 3.5h11v9h-11z", "M2.5 9h11"],
             Icon::Command => &["M6 6h4v4H6z", "M6 6V4.5A1.5 1.5 0 104.5 6H6", "M10 6h1.5A1.5 1.5 0 1010 4.5V6", "M10 10v1.5a1.5 1.5 0 101.5-1.5H10", "M6 10H4.5A1.5 1.5 0 106 11.5V10"],
             Icon::Power => &["M8 2.5v5", "M4.6 4.6a5 5 0 106.8 0"],
+            Icon::Chevron => &["M6 4l4 4-4 4"],
+            Icon::File => &["M4 2.5h5l3 3v8H4z", "M9 2.5v3h3"],
+            Icon::Dash => &["M4.5 8h7"],
             Icon::Sort => &["M5 3v10M2.5 10.5L5 13l2.5-2.5", "M11 13V3M8.5 5.5L11 3l2.5 2.5"],
         }
     }

@@ -250,8 +250,23 @@ pub enum UiSub {
     Cancel,
     /// Show, hide or toggle the sidebar.
     Sidebar(Toggle),
-    /// Show, hide or toggle the inspector under the table.
-    Inspector(Toggle),
+    /// Show, hide or toggle the inspector under the table, and set its height.
+    Inspector {
+        /// Leave out to toggle (unless --height is given, which alone leaves it as it is).
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+        /// Its height in points; dragging its top edge sets the same thing.
+        #[arg(long)]
+        height: Option<u32>,
+    },
+    /// Unfold, fold or toggle a folder in the Files tab of the inspected torrent.
+    Folder {
+        /// Its path inside the torrent, as the Files tab shows it: `Season 1`, `Season 1/Extras`.
+        path: String,
+        /// Leave out to toggle.
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
     /// show, hide, minimize or quit.
     Window {
         /// Hiding closes the window and keeps the torrents running; quit stops them.
@@ -317,7 +332,8 @@ impl Sub {
                 UiSub::Confirm => Ui::Confirm,
                 UiSub::Cancel => Ui::Cancel,
                 UiSub::Sidebar(t) => Ui::Sidebar { open: OnOff::get(t.state) },
-                UiSub::Inspector(t) => Ui::Inspector { open: OnOff::get(t.state) },
+                UiSub::Inspector { state, height } => Ui::Inspector { open: OnOff::get(state), height },
+                UiSub::Folder { path, state } => Ui::Folder { path, open: OnOff::get(state) },
                 UiSub::Window { action } => Ui::Window { action },
                 UiSub::Icon { style } => Ui::Icon { style },
                 UiSub::DefaultApp => Ui::DefaultApp,
@@ -425,7 +441,11 @@ mod tests {
             Ui::Confirm,
             Ui::Cancel,
             Ui::Sidebar { open: Some(false) },
-            Ui::Inspector { open: None },
+            Ui::Inspector { open: None, height: None },
+            Ui::Inspector { open: Some(true), height: Some(320) },
+            Ui::Inspector { open: None, height: Some(180) },
+            Ui::Folder { path: "Season 1/It's Extras".into(), open: None },
+            Ui::Folder { path: "Season 2".into(), open: Some(false) },
             Ui::Window { action: "hide".into() },
             Ui::Icon { style: "dark".into() },
             Ui::DefaultApp,

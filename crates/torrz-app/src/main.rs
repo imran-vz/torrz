@@ -1,6 +1,7 @@
 //! Torrz, the window. `torrz-app` opens it on the real engine; `--demo` uses a simulated swarm.
 //! The `torrz` command line reaches it over the socket set up here.
 
+mod files;
 mod handler;
 mod icon;
 mod state;
@@ -45,6 +46,16 @@ pub fn spec() -> AppSpec<State> {
             ("files", |s| {
                 scene_select(s);
                 s.tab = state::Tab::Files;
+            }),
+            // A torrent of folders in folders, one unfolded, one partly skipped, the inspector taller.
+            ("folders", |s| {
+                s.selected = vec![12];
+                s.tab = state::Tab::Files;
+                s.inspector_h = 400.0;
+                s.backend.exec(&Command::Files { target: "12".into(), include: vec![], skip: vec![8] }, &[]);
+                s.folders.insert((12, "Day 5 - Landing".into()), true);
+                s.folders.insert((12, "Day 5 - Landing/Moonwalk".into()), true);
+                s.refresh();
             }),
             ("peers", |s| {
                 scene_select(s);

@@ -85,7 +85,7 @@ pub fn toolbar(s: &State, leading_inset: f32) -> El {
         .child(sep())
         .child(tool(Icon::Sliders, "Speed Limits (⌘,)", ui(Ui::Dialog { name: "limits".into() }), true))
         .child(tool(Icon::Folder, "Watch a Folder", ui(Ui::Dialog { name: "watch".into() }), true))
-        .child(tool(Icon::Panel, if s.inspector_open { "Hide Inspector (⌘I)" } else { "Show Inspector (⌘I)" }, ui(Ui::Inspector { open: Some(!s.inspector_open) }), true))
+        .child(tool(Icon::Panel, if s.inspector_open { "Hide Inspector (⌘I)" } else { "Show Inspector (⌘I)" }, ui(Ui::Inspector { open: Some(!s.inspector_open), height: None }), true))
         .child(tool(Icon::Command, "Command Palette (⌘K)", ui(Ui::Palette { open: Some(true), query: None }), true))
         .child(search)
 }

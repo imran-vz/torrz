@@ -35,6 +35,22 @@ fn sim(id: u64, name: &str, size: u64, pct: u64, state: TorrentState, down: u64,
     let done = size / 100 * pct;
     let files = if name.ends_with(".iso") {
         vec![(name.to_owned(), size - 50 * KB, true), ("SHA256SUMS".into(), KB, true), ("SHA256SUMS.gpg".into(), 833, true), ("release-notes.html".into(), 48 * KB, false)]
+    } else if name.starts_with("nasa-apollo") {
+        // Folders in folders, as a season pack or an archive has them, with a loose file beside.
+        let paths = [
+            "Day 1 - Launch/01 Countdown.flac",
+            "Day 1 - Launch/02 Liftoff.flac",
+            "Day 1 - Launch/03 Translunar Injection.flac",
+            "Day 4 - Lunar Orbit/01 Lunar Orbit Insertion.flac",
+            "Day 4 - Lunar Orbit/02 Far Side.flac",
+            "Day 5 - Landing/01 Powered Descent.flac",
+            "Day 5 - Landing/02 The Eagle Has Landed.flac",
+            "Day 5 - Landing/Moonwalk/01 First Step.flac",
+            "Day 5 - Landing/Moonwalk/02 Flag and Plaque.flac",
+            "Day 9 - Splashdown/01 Reentry.flac",
+            "README.txt",
+        ];
+        paths.iter().map(|p| ((*p).to_owned(), if p.ends_with(".txt") { 4 * KB } else { (size - 4 * KB) / 10 }, true)).collect()
     } else if name.contains('.') && !name.ends_with("2026") {
         vec![(name.to_owned(), size, true)]
     } else {

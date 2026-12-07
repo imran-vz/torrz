@@ -15,6 +15,7 @@ use crate::state::{Dialog, Origin, State, dispatch};
 use crate::theme::{self as t, Icon, icon};
 
 pub const TITLEBAR: f32 = 48.0;
+pub const STATUS_BAR: f32 = 24.0;
 
 /// Makes `e` a control that runs `cmd`. Its key is the command's own shell line, which is how
 /// the tests hold every control to having one.
@@ -66,7 +67,7 @@ fn status_bar(s: &State) -> El {
     let mut bar = row()
         .key("status-bar")
         .w_full()
-        .h(24.0)
+        .h(STATUS_BAR)
         .px(14.0)
         .gap(16.0)
         .center_y()
@@ -103,7 +104,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(t::WHITE);
     crate::icon::sync(s.icon, cx.system_dark());
     let insets = cx.chrome_insets();
-    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().child(table::toolbar(s, if s.sidebar_open { 0.0 } else { insets.leading })).child(table::table(s));
+    // How tall the table and inspector are together bounds how tall the inspector can be.
+    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().on_layout(|s: &mut State, r: [f32; 4]| s.main_h = r[3]).child(table::toolbar(s, if s.sidebar_open { 0.0 } else { insets.leading })).child(table::table(s));
     if s.inspector_open {
         main = main.child(inspector::inspector(s));
     }
@@ -155,7 +157,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus("search", false);
             true
         }
-        Key::Command('i') => run(s, ui(Ui::Inspector { open: None })),
+        Key::Command('i') => run(s, ui(Ui::Inspector { open: None, height: None })),
         Key::Command('s') if ev.mods.alt => run(s, ui(Ui::Sidebar { open: None })),
         Key::Command(',') => run(s, ui(Ui::Dialog { name: "limits".into() })),
         Key::Command('a') if !typing => run(s, ui(Ui::Select { targets: s.rows.iter().map(|&i| s.snap.torrents[i].id.to_string()).collect() })),

@@ -385,3 +385,67 @@ fn the_piece_map_remembers_what_just_arrived() {
     rt.update(move |s, _| s.set_snapshot(same));
     assert_eq!(rt.state.pieces_generation, generation + 1);
 }
+
+#[test]
+fn the_files_tab_is_a_tree_of_folders_that_fold() {
+    let mut rt = runtime();
+    click(&mut rt, "torrent-12");
+    click(&mut rt, "torrz ui tab files");
+    // Folders first, folded, then the loose file; nothing inside them shows yet.
+    for k in ["torrz ui folder 'Day 1 - Launch'", "torrz ui folder 'Day 5 - Landing'", "torrz files 12 --skip 10"] {
+        assert!(rt.find(k).is_some(), "{k} shows");
+    }
+    assert!(rt.find("torrz files 12 --skip 0").is_none(), "a folded folder hides its files");
+    let y = |rt: &Runtime<State>, k: &str| rt.find(k).unwrap().1;
+    assert!(y(&rt, "torrz ui folder 'Day 9 - Splashdown'") < y(&rt, "torrz files 12 --skip 10"), "folders come before files");
+
+    click(&mut rt, "torrz ui folder 'Day 5 - Landing'");
+    assert_eq!(rt.state.open_folders(), ["Day 5 - Landing"]);
+    assert!(rt.find("torrz ui folder 'Day 5 - Landing/Moonwalk'").is_some());
+    assert!(y(&rt, "torrz ui folder 'Day 5 - Landing/Moonwalk'") < y(&rt, "torrz files 12 --skip 5"), "inside it too, folders first");
+
+    // A folder's box skips everything in it, and ticks it all again.
+    click(&mut rt, "torrz files 12 --skip 5,6,7,8");
+    let included = |rt: &Runtime<State>| rt.state.snap.detail.as_ref().unwrap().files.iter().map(|f| f.included).collect::<Vec<_>>();
+    assert_eq!(included(&rt).iter().filter(|i| !**i).count(), 4);
+    click(&mut rt, "torrz files 12 --include 5,6,7,8");
+    assert!(included(&rt).iter().all(|i| *i));
+
+    click(&mut rt, "torrz ui folder 'Day 5 - Landing'");
+    assert!(rt.state.open_folders().is_empty());
+    // The command line reaches the same folders, and says which do not exist.
+    run(&mut rt, Command::Ui(Ui::Folder { path: "Day 5 - Landing/Moonwalk".into(), open: Some(true) }));
+    assert!(rt.state.open_folders().is_empty(), "unfolded, but inside a folded folder");
+    rt.update(|s, tx| assert!(!dispatch(s, Command::Ui(Ui::Folder { path: "Day 6".into(), open: None }), Origin::Cli, tx).ok));
+
+    // A torrent whose files all sit in one folder opens it by itself.
+    click(&mut rt, "torrent-10");
+    assert_eq!(rt.state.open_folders(), ["Project.Gutenberg.DVD.2026"]);
+    assert!(rt.find("torrz files 10 --skip 0").is_some());
+}
+
+#[test]
+fn dragging_the_inspector_s_top_edge_resizes_it() {
+    let mut rt = runtime();
+    let start = rt.state.inspector_height();
+    assert_eq!(start, crate::state::INSPECTOR_DEFAULT);
+    let (x, y) = rt.find("inspector-resize").expect("a handle on the inspector's edge");
+    rt.pointer_down(x, y);
+    for step in 1..=10 {
+        rt.pointer_move(x, y - step as f32 * 10.0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(x, y - 100.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.inspector_height(), start + 100.0);
+    let log: Vec<&str> = rt.state.log.iter().map(|l| l.cli.as_str()).collect();
+    assert_eq!(log, ["torrz ui inspector --height 344"], "one line, where the drag came to rest");
+
+    // It leaves the table room, however far it is dragged or asked.
+    run(&mut rt, Command::Ui(Ui::Inspector { open: None, height: Some(5000) }));
+    let room = 740.0 - crate::view::TITLEBAR - crate::view::STATUS_BAR - crate::state::TABLE_MIN;
+    assert_eq!(rt.state.inspector_height(), room);
+    assert!(rt.state.inspector_open, "a height alone doesn't hide it");
+    run(&mut rt, Command::Ui(Ui::Inspector { open: None, height: Some(10) }));
+    assert_eq!(rt.state.inspector_height(), crate::state::INSPECTOR_MIN);
+}

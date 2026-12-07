@@ -37,6 +37,8 @@ pub struct Config {
     /// The best public trackers when they were last ranked, and when that was (Unix seconds).
     pub best_trackers: Vec<RankedTracker>,
     pub best_trackers_at: u64,
+    /// The inspector's height in points, as it was last dragged or set; `None` for the default.
+    pub inspector_height: Option<u32>,
 }
 
 /// How long a ranking of the public trackers is used before they are probed again.
@@ -186,6 +188,16 @@ impl Backend {
 
     pub fn set_app_icon(&self, style: &str) {
         self.cfg().app_icon = style.to_owned();
+        self.save();
+    }
+
+    /// The inspector's height in points, as it was last set.
+    pub fn inspector_height(&self) -> Option<u32> {
+        self.cfg().inspector_height
+    }
+
+    pub fn set_inspector_height(&self, h: u32) {
+        self.cfg().inspector_height = Some(h);
         self.save();
     }
 
