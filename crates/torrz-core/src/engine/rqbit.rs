@@ -63,6 +63,7 @@ pub struct RqbitOptions {
 
 impl RqbitEngine {
     pub fn start(o: RqbitOptions) -> anyhow::Result<Self> {
+        raise_open_file_limit();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("torrz-engine").build()?;
         std::fs::create_dir_all(&o.download_dir).with_context(|| format!("cannot create {}", o.download_dir.display()))?;
         std::fs::create_dir_all(&o.state_dir)?;
@@ -335,6 +336,47 @@ impl Engine for RqbitEngine {
 }
 
 /// The `tr` parameters of a magnet link.
+/// An app opened from Finder may hold 256 files open, and librqbit keeps every file of every
+/// torrent open besides a socket for each peer: a few large torrents use them all, and the next
+/// one fails partway through making its files. The limit is raised as far as the system allows.
+/// Returns the limit now in force.
+#[cfg(unix)]
+fn raise_open_file_limit() -> libc::rlim_t {
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed to them.
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return 0;
+        }
+        // macOS refuses a soft limit above kern.maxfilesperproc, and so above "unlimited";
+        // OPEN_MAX is the value it has always taken.
+        #[cfg(target_os = "macos")]
+        let tries = [l.rlim_max.min(max_files_per_proc().unwrap_or(10240)), l.rlim_max.min(10240)];
+        #[cfg(not(target_os = "macos"))]
+        let tries = [l.rlim_max];
+        for want in tries {
+            if want > l.rlim_cur && libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: want, rlim_max: l.rlim_max }) == 0 {
+                return want;
+            }
+        }
+        l.rlim_cur
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() -> u64 {
+    0
+}
+
+#[cfg(target_os = "macos")]
+fn max_files_per_proc() -> Option<libc::rlim_t> {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated and `v` is as big as `len` says.
+    let r = unsafe { libc::sysctlbyname(c"kern.maxfilesperproc".as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null_mut(), 0) };
+    (r == 0 && v > 0).then_some(v as libc::rlim_t)
+}
+
 /// The folder a torrent of several files gets inside a chosen one: its own name, as librqbit
 /// names it in the session's folder, or its info hash when the name would climb out.
 fn own_folder(name: Option<&str>, hash: &str) -> String {
@@ -390,6 +432,23 @@ mod tests {
             }
             assert!(start.elapsed() < Duration::from_secs(60), "#{id} never finished checking");
             std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_open_file_limit_is_raised_from_what_finder_gives() {
+        // SAFETY: as in raise_open_file_limit.
+        unsafe {
+            let mut l: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut l), 0);
+            let before = l.rlim_cur;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 256, rlim_max: l.rlim_max }), 0);
+            let now = super::raise_open_file_limit();
+            assert!(now >= l.rlim_max.min(10240), "only {now} files");
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut l);
+            assert_eq!(l.rlim_cur, now);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: before.max(l.rlim_cur), rlim_max: l.rlim_max });
         }
     }
 

@@ -31,3 +31,8 @@ All notable changes to Torrz are recorded here. The format follows
 - A code of conduct, a security policy, issue and pull request templates, and CI.
 
 [Unreleased]: https://github.com/imran-vz/torrz/commits/main
+
+### Fixed
+
+- Adding a torrent while others download no longer fails partway with "Too many open files":
+  the engine raises the 256-file limit that apps opened from Finder start with.
