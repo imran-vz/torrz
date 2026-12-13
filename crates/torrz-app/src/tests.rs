@@ -150,6 +150,7 @@ fn every_control_in_every_screen_has_a_command_line() {
             "search" => "torrz ui search x",
             "palette-input" => "torrz ui palette on --query x",
             "dialog-source" | "choose-file" => "torrz ui field source x",
+            "dialog-dir" | "choose-folder" => "torrz ui field dir x",
             "dialog-down" => "torrz ui field down 1M",
             "dialog-up" => "torrz ui field up 1M",
             _ => return None,
@@ -163,6 +164,8 @@ fn every_control_in_every_screen_has_a_command_line() {
         ("palette", vec![Command::Ui(Ui::Select { targets: vec!["1".into()] }), Command::Ui(Ui::Palette { open: Some(true), query: None })]),
         ("add dialog", vec![Command::Ui(Ui::Dialog { name: "add".into() })]),
         ("limits dialog", vec![Command::Ui(Ui::Dialog { name: "limits".into() })]),
+        ("add dialog with a file", vec![Command::Ui(Ui::Dialog { name: "add".into() }), Command::Ui(Ui::Field { name: "source".into(), value: "/tmp/x.torrent".into() })]),
+        ("watch dialog", vec![Command::Ui(Ui::Dialog { name: "watch".into() })]),
         ("remove dialog", vec![Command::Ui(Ui::Select { targets: vec!["1".into()] }), Command::Ui(Ui::Dialog { name: "remove".into() })]),
     ];
     let mut checked = 0;
@@ -192,4 +195,257 @@ fn every_control_in_every_screen_has_a_command_line() {
         check(tab.id(), &rt);
     }
     assert!(checked > 300, "only {checked} controls were found: the roles this test looks for have changed");
+}
+
+#[test]
+fn the_add_dialog_offers_the_trash_only_for_a_torrent_file() {
+    let mut rt = runtime();
+    click(&mut rt, "torrz ui dialog add");
+    run(&mut rt, Command::Ui(Ui::Field { name: "source".into(), value: "magnet:?xt=urn:btih:abc".into() }));
+    assert!(rt.find("torrz ui field trash on").is_none(), "a link has no file to trash");
+
+    // A file that isn't there: the line carries --trash, and the backend refuses it, so no real
+    // file goes to the Trash in a test.
+    let missing = std::env::temp_dir().join("torrz-test-missing.torrent");
+    run(&mut rt, Command::Ui(Ui::Field { name: "source".into(), value: missing.display().to_string() }));
+    click(&mut rt, "torrz ui field trash on");
+    assert!(matches!(rt.state.dialog, Dialog::Add { trash: true, .. }));
+    click(&mut rt, "torrz ui confirm");
+    let line = format!("torrz add {} --trash", missing.display());
+    let add = rt.state.log.iter().find(|l| l.cli == line).unwrap_or_else(|| panic!("{line} is in the log"));
+    assert!(!add.ok);
+    assert!(rt.state.trash_added, "the next add dialog starts with the box ticked");
+}
+
+#[test]
+fn the_add_dialog_saves_to_the_folder_it_names() {
+    let root = std::env::temp_dir().join(format!("torrz-test-add-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut rt = runtime();
+    click(&mut rt, "torrz ui dialog add");
+    let Dialog::Add { dir, .. } = &rt.state.dialog else { panic!("the add dialog is open") };
+    assert_eq!(dir.text, rt.state.snap.session.download_dir, "it starts on the session's folder");
+    run(&mut rt, Command::Ui(Ui::Field { name: "source".into(), value: "magnet:?xt=urn:btih:abc&dn=Elsewhere".into() }));
+
+    // A file is not a folder, and the dialog stays open to fix it.
+    let file = root.join("a-file");
+    std::fs::write(&file, b"").unwrap();
+    run(&mut rt, Command::Ui(Ui::Field { name: "dir".into(), value: file.display().to_string() }));
+    click(&mut rt, "torrz ui confirm");
+    assert!(matches!(rt.state.dialog, Dialog::Add { .. }), "a bad folder keeps the dialog open");
+
+    // A folder that isn't there yet is made.
+    let target = root.join("new folder");
+    run(&mut rt, Command::Ui(Ui::Field { name: "dir".into(), value: target.display().to_string() }));
+    click(&mut rt, "torrz ui confirm");
+    assert!(matches!(rt.state.dialog, Dialog::None));
+    assert!(target.is_dir());
+    let added = rt.state.snap.torrents.last().expect("a torrent");
+    assert_eq!((added.name.as_str(), added.save_path.as_str()), ("Elsewhere", target.display().to_string().as_str()));
+
+    // The next add dialog starts where this one saved.
+    click(&mut rt, "torrz ui dialog add");
+    let Dialog::Add { dir, .. } = &rt.state.dialog else { panic!("the add dialog is open") };
+    assert_eq!(dir.text, target.display().to_string());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn the_watch_dialog_sets_the_folder_and_the_status_bar_shows_it() {
+    let dir = std::env::temp_dir().join(format!("torrz-test-watch-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rt = runtime();
+    click(&mut rt, "torrz ui dialog watch");
+    assert!(matches!(rt.state.dialog, Dialog::Watch { trash: true, .. }), "a first watch folder trashes what it adds");
+    rt.update(|s, tx| assert!(!dispatch(s, Command::Ui(Ui::Confirm), Origin::Cli, tx).ok, "no folder yet"));
+    run(&mut rt, Command::Ui(Ui::Field { name: "dir".into(), value: dir.display().to_string() }));
+    click(&mut rt, "torrz ui field trash off");
+    click(&mut rt, "torrz ui confirm");
+    assert!(matches!(rt.state.dialog, Dialog::None));
+    let ss = &rt.state.snap.session;
+    assert_eq!(ss.watch_dir.as_deref().map(std::path::Path::new), Some(dir.canonicalize().unwrap().as_path()));
+    assert!(!ss.watch_trash);
+
+    // The status bar's folder opens the dialog again, filled in; clearing the folder stops.
+    click(&mut rt, "torrz ui dialog watch");
+    assert!(matches!(&rt.state.dialog, Dialog::Watch { dir: d, trash: false } if !d.text.is_empty()));
+    run(&mut rt, Command::Ui(Ui::Field { name: "dir".into(), value: String::new() }));
+    click(&mut rt, "torrz ui confirm");
+    assert_eq!(rt.state.snap.session.watch_dir, None);
+    assert!(rt.state.log.iter().any(|l| l.cli == "torrz watch --off" && l.ok));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn right_click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key:?}"));
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    settle(rt);
+}
+
+/// Every item's id in a menu and its submenus.
+fn menu_ids(menu: &rune::PopupMenu) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for e in menu.entries() {
+        match e {
+            rune::PopupEntry::Item(i) => out.push((i.id().to_owned(), i.is_enabled())),
+            rune::PopupEntry::Submenu { menu, .. } => out.extend(menu_ids(menu)),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn right_clicking_a_row_selects_it_and_its_menu_runs_command_lines() {
+    let mut rt = runtime();
+    click(&mut rt, "torrent-1");
+    right_click(&mut rt, "torrent-2");
+    assert_eq!(rt.state.selected, [2], "a row outside the selection becomes the selection");
+    let menu = rt.popup_menu().expect("the context menu is open").clone();
+    let ids = menu_ids(&menu);
+    // The parity promise, for the menu: each item is a line the CLI accepts.
+    for (id, _) in &ids {
+        assert!(matches!(parse_line(id), Ok(Parsed::Run(_))), "menu item {id:?} is not a command line");
+    }
+    let has = |line: &str| ids.iter().any(|(id, _)| id == line);
+    assert!(has("torrz pause 2") && !has("torrz resume 2"), "a downloading torrent offers Pause");
+    for line in ["torrz reveal 2", "torrz ui copy magnet 2", "torrz category 2 --clear", "torrz category 2 --name Films", "torrz trackers add 2", "torrz ui dialog remove"] {
+        assert!(has(line), "the menu has {line}");
+    }
+    rt.resolve_popup(Some("torrz pause 2")).unwrap();
+    settle(&mut rt);
+    assert_eq!(state_of(&rt, 2), TorrentState::Paused);
+    assert_eq!(rt.state.log.back().map(|l| l.cli.as_str()), Some("torrz pause 2"));
+
+    // With two selected, it acts on both.
+    rt.update(|s, tx| {
+        dispatch(s, Command::Ui(Ui::Select { targets: vec!["1".into(), "2".into()] }), Origin::Cli, tx);
+    });
+    right_click(&mut rt, "torrent-2");
+    let ids = menu_ids(rt.popup_menu().expect("open"));
+    assert!(ids.iter().any(|(id, _)| id == "torrz resume 1 2") && ids.iter().any(|(id, _)| id == "torrz pause 1 2"));
+    rt.resolve_popup(None).unwrap();
+}
+
+#[test]
+fn trackers_and_copies_work_from_the_window() {
+    let mut rt = runtime();
+    click(&mut rt, "torrent-2");
+    click(&mut rt, "torrz ui tab trackers");
+    assert!(rt.state.torrent(2).unwrap().trackers.is_empty());
+    click(&mut rt, "torrz trackers add 2");
+    assert_eq!(rt.state.torrent(2).unwrap().trackers.len(), 5, "the demo's best trackers, with no network");
+    click(&mut rt, "torrz trackers auto on");
+    assert!(rt.state.snap.session.auto_trackers);
+
+    let mut copied = None;
+    rt.update(|s, tx| {
+        let r = dispatch(s, Command::Ui(Ui::Copy { what: "magnet".into(), target: "2".into() }), Origin::Cli, tx);
+        copied = r.data.as_str().map(str::to_owned);
+    });
+    let hash = rt.state.torrent(2).unwrap().hash.clone();
+    assert_eq!(copied, Some(format!("magnet:?xt=urn:btih:{hash}&dn=Sintel.2010.4K.OpenMovie.mkv")));
+}
+
+#[test]
+fn the_peers_tab_ranks_by_speed_and_says_where_the_download_comes_from() {
+    let mut rt = runtime();
+    click(&mut rt, "torrent-1");
+    click(&mut rt, "torrz ui tab peers");
+    assert!(rt.find("peer-summary").is_some());
+    let d = rt.state.snap.detail.as_ref().expect("detail");
+    let fastest = d.peers.iter().map(|p| p.down).max().unwrap();
+    assert!(fastest > 0, "the demo's peers have speeds");
+    assert!(d.peers.iter().any(|p| p.kind == "tcp") && d.peers.iter().any(|p| p.kind == "utp"));
+}
+
+#[test]
+fn the_piece_map_remembers_what_just_arrived() {
+    let mut rt = runtime();
+    click(&mut rt, "torrent-1");
+    click(&mut rt, "torrz ui tab pieces");
+    assert!(rt.find("piece-map").is_some() && rt.find("piece-tile-0").is_some());
+    let generation = rt.state.pieces_generation;
+    let mut snap = rt.state.snap.clone();
+    let map = &mut snap.detail.as_mut().unwrap().piece_map;
+    let was = map.clone();
+    let i = map.iter().position(|v| *v < 255).unwrap();
+    map[i] = 255;
+    rt.update(move |s, _| s.set_snapshot(snap));
+    settle(&mut rt);
+    assert_eq!(rt.state.pieces_generation, generation + 1);
+    assert_eq!(rt.state.pieces_before, was, "the map as it was, for the flash");
+    let tile = format!("piece-new-{}-{}", generation + 1, i / 10);
+    assert!(rt.find(&tile).is_some(), "the cell that filled flashes ({tile})");
+
+    // The same map again changes nothing.
+    let same = rt.state.snap.clone();
+    rt.update(move |s, _| s.set_snapshot(same));
+    assert_eq!(rt.state.pieces_generation, generation + 1);
+}
+
+#[test]
+fn the_files_tab_is_a_tree_of_folders_that_fold() {
+    let mut rt = runtime();
+    click(&mut rt, "torrent-12");
+    click(&mut rt, "torrz ui tab files");
+    // Folders first, folded, then the loose file; nothing inside them shows yet.
+    for k in ["torrz ui folder 'Day 1 - Launch'", "torrz ui folder 'Day 5 - Landing'", "torrz files 12 --skip 10"] {
+        assert!(rt.find(k).is_some(), "{k} shows");
+    }
+    assert!(rt.find("torrz files 12 --skip 0").is_none(), "a folded folder hides its files");
+    let y = |rt: &Runtime<State>, k: &str| rt.find(k).unwrap().1;
+    assert!(y(&rt, "torrz ui folder 'Day 9 - Splashdown'") < y(&rt, "torrz files 12 --skip 10"), "folders come before files");
+
+    click(&mut rt, "torrz ui folder 'Day 5 - Landing'");
+    assert_eq!(rt.state.open_folders(), ["Day 5 - Landing"]);
+    assert!(rt.find("torrz ui folder 'Day 5 - Landing/Moonwalk'").is_some());
+    assert!(y(&rt, "torrz ui folder 'Day 5 - Landing/Moonwalk'") < y(&rt, "torrz files 12 --skip 5"), "inside it too, folders first");
+
+    // A folder's box skips everything in it, and ticks it all again.
+    click(&mut rt, "torrz files 12 --skip 5,6,7,8");
+    let included = |rt: &Runtime<State>| rt.state.snap.detail.as_ref().unwrap().files.iter().map(|f| f.included).collect::<Vec<_>>();
+    assert_eq!(included(&rt).iter().filter(|i| !**i).count(), 4);
+    click(&mut rt, "torrz files 12 --include 5,6,7,8");
+    assert!(included(&rt).iter().all(|i| *i));
+
+    click(&mut rt, "torrz ui folder 'Day 5 - Landing'");
+    assert!(rt.state.open_folders().is_empty());
+    // The command line reaches the same folders, and says which do not exist.
+    run(&mut rt, Command::Ui(Ui::Folder { path: "Day 5 - Landing/Moonwalk".into(), open: Some(true) }));
+    assert!(rt.state.open_folders().is_empty(), "unfolded, but inside a folded folder");
+    rt.update(|s, tx| assert!(!dispatch(s, Command::Ui(Ui::Folder { path: "Day 6".into(), open: None }), Origin::Cli, tx).ok));
+
+    // A torrent whose files all sit in one folder opens it by itself.
+    click(&mut rt, "torrent-10");
+    assert_eq!(rt.state.open_folders(), ["Project.Gutenberg.DVD.2026"]);
+    assert!(rt.find("torrz files 10 --skip 0").is_some());
+}
+
+#[test]
+fn dragging_the_inspector_s_top_edge_resizes_it() {
+    let mut rt = runtime();
+    let start = rt.state.inspector_height();
+    assert_eq!(start, crate::state::INSPECTOR_DEFAULT);
+    let (x, y) = rt.find("inspector-resize").expect("a handle on the inspector's edge");
+    rt.pointer_down(x, y);
+    for step in 1..=10 {
+        rt.pointer_move(x, y - step as f32 * 10.0);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(x, y - 100.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.inspector_height(), start + 100.0);
+    let log: Vec<&str> = rt.state.log.iter().map(|l| l.cli.as_str()).collect();
+    assert_eq!(log, ["torrz ui inspector --height 344"], "one line, where the drag came to rest");
+
+    // It leaves the table room, however far it is dragged or asked.
+    run(&mut rt, Command::Ui(Ui::Inspector { open: None, height: Some(5000) }));
+    let room = 740.0 - crate::view::TITLEBAR - crate::view::STATUS_BAR - crate::state::TABLE_MIN;
+    assert_eq!(rt.state.inspector_height(), room);
+    assert!(rt.state.inspector_open, "a height alone doesn't hide it");
+    run(&mut rt, Command::Ui(Ui::Inspector { open: None, height: Some(10) }));
+    assert_eq!(rt.state.inspector_height(), crate::state::INSPECTOR_MIN);
 }

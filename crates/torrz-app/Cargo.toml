@@ -3,6 +3,14 @@ name = "torrz-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "The Torrz window: a desktop BitTorrent client whose every control is also a command."
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
 
 [dependencies]
 torrz-core.workspace = true
@@ -11,3 +19,10 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+
+# Asking macOS to open magnet links with Torrz. The versions match the ones Rune already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSWorkspace"] }

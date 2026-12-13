@@ -118,7 +118,7 @@ fn print(cmd: &Command, r: &Response) {
                 if !d.peers.is_empty() {
                     println!("  peers:");
                     for p in d.peers.iter().take(12) {
-                        println!("    {:<40} {:<22} down {:>9}  up {:>9}", p.addr, p.client, size(p.downloaded), size(p.uploaded));
+                        println!("    {:<40} {:<22} {:<4} ↓ {:>11} ({:>9})  ↑ {:>11} ({:>9})", p.addr, p.client, p.kind, speed(p.down), size(p.downloaded), speed(p.up), size(p.uploaded));
                     }
                 }
             }
@@ -132,6 +132,13 @@ fn print(cmd: &Command, r: &Response) {
         }
         Command::Ui(Ui::State) => println!("{}", serde_json::to_string_pretty(&r.data).unwrap_or_default()),
         Command::Reveal { .. } => println!("{}", r.data["path"].as_str().unwrap_or(&r.message)),
+        Command::Ui(Ui::Copy { .. }) => println!("{}", r.data.as_str().unwrap_or(&r.message)),
+        Command::BestTrackers { .. } => {
+            let best: Vec<torrz_core::model::RankedTracker> = serde_json::from_value(r.data.clone()).unwrap_or_default();
+            for t in best {
+                println!("{:>5} ms  {}", t.ms, t.url);
+            }
+        }
         _ => println!("{}", if r.message.is_empty() { "ok" } else { &r.message }),
     }
 }

@@ -3,15 +3,14 @@
 
 use std::collections::VecDeque;
 
-use rune::{El, ScrollSpec, Shape, canvas, col, el, row, text};
+use rune::{Cursor, Drag, El, Phase, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
 use torrz_core::model::{eta, size, speed};
-use torrz_core::{Command, Detail, Torrent, Ui};
+use torrz_core::{Command, Detail, FileEntry, Peer, Torrent, TorrentState, Ui};
 
 use super::{act, bar_color, ui};
-use crate::state::{HISTORY, Origin, State, Tab};
+use crate::files::{Folder, file_name};
+use crate::state::{HISTORY, INSPECTOR_DEFAULT, Origin, State, Tab, dispatch};
 use crate::theme as t;
-
-pub const HEIGHT: f32 = 244.0;
 const GRAPH_W: f32 = 306.0;
 const GRAPH_H: f32 = 118.0;
 
@@ -164,47 +163,178 @@ fn list_head(cols: &[(&str, Option<f32>, bool)]) -> El {
     h
 }
 
+/// How far each level of the file tree sits in from the one around it.
+const INDENT: f32 = 16.0;
+
+/// A checkbox: ticked (`Some(true)`), empty (`Some(false)`) or, for a folder some of whose files
+/// are skipped, a dash (`None`).
+fn check(state: Option<bool>) -> El {
+    let on = state != Some(false);
+    el().size(13.0, 13.0)
+        .radius(3.5)
+        .center()
+        .fill(if on { t::BLUE } else { t::BLUE.alpha(0.0) })
+        .border(1.2, if on { t::BLUE } else { t::GREY })
+        .children(on.then(|| t::icon(if state.is_some() { t::Icon::Check } else { t::Icon::Dash }, 9.0, t::WHITE)))
+}
+
+/// A row's progress, percentage and size columns.
+fn progress_cells(line: El, pct: f32, bytes: u64, ink: rune::Color, bar: rune::Color) -> El {
+    line.child(el().w(120.0).h(4.0).radius(2.0).fill(t::TRACK).child(el().h(4.0).w_frac(pct).radius(2.0).fill(bar)))
+        .child(row().w(44.0).justify_end().child(text(format!("{:.0}%", (pct * 100.0).floor())).font(t::SMALL).color(ink)))
+        .child(row().w(72.0).justify_end().child(text(size(bytes)).font(t::SMALL).color(ink)))
+}
+
+fn tree_line(depth: usize) -> El {
+    row().w_full().h(26.0).pl(16.0 + depth as f32 * INDENT).pr(16.0).gap(8.0).center_y().hover(t::HOVER)
+}
+
+fn folder_row(tor: &Torrent, f: &Folder, depth: usize, open: bool) -> El {
+    let id = tor.id.to_string();
+    let all = f.included == f.count;
+    // Its box downloads everything in it; on a folder already whole, it skips everything.
+    let cmd = if all { Command::Files { target: id, include: vec![], skip: f.indices() } } else { Command::Files { target: id, include: f.indices(), skip: vec![] } };
+    let state = if all { Some(true) } else if f.included == 0 { Some(false) } else { None };
+    let tick = act(row().size(18.0, 22.0).center().child(check(state)).label(format!("Download everything in {}", f.path)).checked(all), cmd).role("checkbox");
+    // Progress counts the files it will download; a folder skipped whole shows them all, greyed.
+    let (done, total) = if f.included > 0 { (f.included_done, f.included_size) } else { (f.done, f.size) };
+    let pct = if total == 0 { 1.0 } else { (done as f32 / total as f32).min(1.0) };
+    let ink = if f.included > 0 { t::TEXT_2 } else { t::FAINT };
+    let count = if f.count == 1 {
+        "1 file".to_owned()
+    } else if all || f.included == 0 {
+        format!("{} files", f.count)
+    } else {
+        format!("{} of {} files", f.included, f.count)
+    };
+    let chevron = row().key("chevron").size(12.0, 12.0).center().rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 }).child(t::icon(t::Icon::Chevron, 12.0, t::MUTED));
+    let line = tree_line(depth)
+        .child(chevron)
+        .child(tick)
+        .child(t::icon(t::Icon::Folder, 14.0, if f.included > 0 { t::BLUE_TEXT } else { t::FAINT }))
+        .child(row().grow(1.0).min_w(0.0).gap(8.0).center_y().child(text(f.name.clone()).font(t::BODY_M).color(ink).truncate()).child(text(count).font(t::SMALL).color(t::FAINT)));
+    let line = progress_cells(line, pct, f.size, ink, if f.included > 0 { bar_color(tor.state) } else { t::GREY }).label(format!("{} {}", if open { "Fold" } else { "Unfold" }, f.path)).help(f.path.clone());
+    act(line, ui(Ui::Folder { path: f.path.clone(), open: None }))
+}
+
+fn file_row(tor: &Torrent, f: &FileEntry, depth: usize) -> El {
+    let (id, index) = (tor.id.to_string(), f.index);
+    let cmd = if f.included { Command::Files { target: id, include: vec![], skip: vec![index] } } else { Command::Files { target: id, include: vec![index], skip: vec![] } };
+    let pct = if f.size == 0 { 1.0 } else { (f.done as f32 / f.size as f32).min(1.0) };
+    let ink = if f.included { t::TEXT_2 } else { t::FAINT };
+    // The chevron's room, left empty, lines its box up with its folder's.
+    let line = tree_line(depth)
+        .child(el().w(12.0))
+        .child(row().size(18.0, 22.0).center().child(check(Some(f.included))))
+        .child(t::icon(t::Icon::File, 14.0, t::FAINT))
+        .child(text(file_name(f).to_owned()).font(t::BODY).color(ink).grow(1.0).min_w(0.0).truncate());
+    let line = progress_cells(line, pct, f.size, ink, if f.included { bar_color(tor.state) } else { t::GREY }).label(format!("Download {}", f.path)).help(f.path.clone()).checked(f.included);
+    act(line, cmd).role("checkbox")
+}
+
+/// The rows under `f`: its folders, each followed by what it holds when unfolded, then its files.
+fn tree_rows(s: &State, tor: &Torrent, f: &Folder, depth: usize, out: &mut Vec<El>) {
+    let alone = f.opens_alone();
+    for sub in &f.folders {
+        let open = s.folder_open(tor.id, &sub.path, alone);
+        out.push(folder_row(tor, sub, depth, open));
+        if open {
+            tree_rows(s, tor, sub, depth + 1, out);
+        }
+    }
+    for file in &f.files {
+        out.push(file_row(tor, file, depth));
+    }
+}
+
 fn files(s: &State) -> El {
     let Some(tor) = s.inspected() else { return placeholder("Select a torrent to see its files.") };
     let Some(d) = s.snap.detail.as_ref().filter(|d| d.id == tor.id && !d.files.is_empty()) else { return placeholder("Waiting for the file list…") };
-    let mut list = col().w_full();
-    for f in &d.files {
-        let (id, index) = (tor.id.to_string(), f.index);
-        let cmd = if f.included { Command::Files { target: id, include: vec![], skip: vec![index] } } else { Command::Files { target: id, include: vec![index], skip: vec![] } };
-        let check = el()
-            .size(13.0, 13.0)
-            .radius(3.5)
-            .center()
-            .fill(if f.included { t::BLUE } else { t::BLUE.alpha(0.0) })
-            .border(1.2, if f.included { t::BLUE } else { t::GREY })
-            .children(f.included.then(|| t::icon(t::Icon::Check, 9.0, t::WHITE)));
-        let pct = if f.size == 0 { 1.0 } else { (f.done as f32 / f.size as f32).min(1.0) };
-        let ink = if f.included { t::TEXT_2 } else { t::FAINT };
-        let line = row()
-            .w_full()
-            .h(26.0)
-            .px(16.0)
-            .gap(12.0)
-            .center_y()
-            .hover(t::HOVER)
-            .child(check)
-            .child(text(f.path.clone()).font(t::BODY).color(ink).grow(1.0).truncate())
-            .child(el().w(120.0).h(4.0).radius(2.0).fill(t::TRACK).child(el().h(4.0).w_frac(pct).radius(2.0).fill(if f.included { bar_color(tor.state) } else { t::GREY })))
-            .child(row().w(44.0).justify_end().child(text(format!("{:.0}%", (pct * 100.0).floor())).font(t::SMALL).color(ink)))
-            .child(row().w(72.0).justify_end().child(text(size(f.size)).font(t::SMALL).color(ink)))
-            .label(format!("Download {}", f.path))
-            .checked(f.included);
-        list = list.child(act(line, cmd).role("checkbox"));
+    let mut rows = Vec::new();
+    tree_rows(s, tor, &Folder::build(&d.files), 0, &mut rows);
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(list_head(&[("Name", None, false), ("Progress", Some(120.0), false), ("", Some(44.0), true), ("Size", Some(72.0), true)]))
+        .child(col().key("file-tree").w_full().children(rows).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+/// The shade of the `rank`th biggest source in the "where it comes from" bar.
+fn source_shade(rank: usize) -> rune::Color {
+    t::BLUE.alpha([1.0, 0.78, 0.62, 0.5, 0.4, 0.32][rank.min(5)])
+}
+
+/// Where the download is coming from: one segment a peer, by its share of what arrives now (or,
+/// when nothing is arriving, of what it has given), the biggest first.
+fn sources(peers: &[Peer]) -> El {
+    let now: u64 = peers.iter().map(|p| p.down).sum();
+    let by = |p: &Peer| if now > 0 { p.down } else { p.downloaded };
+    let total: u64 = peers.iter().map(by).sum();
+    let mut bar = row().w(300.0).h(8.0).radius(4.0).clip_rounded(4.0).gap(1.0).fill(t::TRACK);
+    if total == 0 {
+        return bar;
     }
-    col().w_full().grow(1.0).min_h(0.0).child(list_head(&[("", Some(13.0), false), ("File", None, false), ("Progress", Some(120.0), false), ("", Some(44.0), true), ("Size", Some(72.0), true)])).child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+    let mut ranked: Vec<&Peer> = peers.iter().filter(|p| by(p) > 0).collect();
+    ranked.sort_by_key(|p| std::cmp::Reverse(by(p)));
+    let shown = ranked.len().min(6);
+    for (i, p) in ranked[..shown].iter().enumerate() {
+        let share = by(p) as f32 / total as f32;
+        let who = if p.client.is_empty() { p.addr.clone() } else { format!("{} · {}", p.client, p.addr) };
+        bar = bar.child(el().w_frac(share).h_full().fill(source_shade(i)).help(format!("{who}: {:.0}%", share * 100.0)));
+    }
+    let rest: u64 = ranked[shown..].iter().map(|p| by(p)).sum();
+    if rest > 0 {
+        bar = bar.child(el().w_frac(rest as f32 / total as f32).h_full().fill(t::GREY).help(format!("{} more peers", ranked.len() - shown)));
+    }
+    bar
+}
+
+fn state_dot(state: &str) -> rune::Color {
+    match state {
+        "live" => t::GREEN,
+        "connecting" | "queued" => t::AMBER,
+        _ => t::GREY,
+    }
 }
 
 fn peers(s: &State) -> El {
     let Some(tor) = s.inspected() else { return placeholder("Select a torrent to see its peers.") };
     let d = s.snap.detail.as_ref().filter(|d| d.id == tor.id);
     let Some(d) = d.filter(|d| !d.peers.is_empty()) else { return placeholder(if tor.peers_seen == 0 { "No peers yet." } else { "Not connected to any peers right now." }) };
+    let mut ps: Vec<&Peer> = d.peers.iter().collect();
+    ps.sort_by(|a, b| b.down.cmp(&a.down).then(b.downloaded.cmp(&a.downloaded)).then_with(|| a.addr.cmp(&b.addr)));
+    let fastest = ps.iter().map(|p| p.down).max().unwrap_or(0).max(1);
+    let live = ps.iter().filter(|p| p.state == "live").count();
+    let kinds = |k: &str| ps.iter().filter(|p| p.kind == k).count();
+    let summary = [format!("{live} connected"), format!("{} seen", tor.peers_seen.max(ps.len() as u32)), format!("{} TCP", kinds("tcp")), format!("{} uTP", kinds("utp"))].join(" · ");
+    let head = row()
+        .key("peer-summary")
+        .w_full()
+        .h(34.0)
+        .px(16.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t::RULE)
+        .child(text(summary).font(t::SMALL).color(t::MUTED))
+        .child(el().grow(1.0))
+        .child(text(if ps.iter().any(|p| p.down > 0) { "Arriving from" } else { "Came from" }).font(t::SMALL).color(t::FAINT))
+        .child(sources(&d.peers));
+
+    let dim = |x: String, c| text(x).font(t::SMALL).color(c);
     let mut list = col().w_full();
-    for p in &d.peers {
+    for p in ps {
+        let badge = match p.kind.as_str() {
+            "" => el().w(34.0),
+            k => row().w(34.0).child(row().h(16.0).px(5.0).radius(4.0).center().fill(t::WHITE.alpha(0.08)).child(text(if k == "utp" { "uTP".to_owned() } else { k.to_uppercase() }).font(t::TINY_B).color(t::MUTED))),
+        };
+        let down = row()
+            .w(130.0)
+            .gap(8.0)
+            .center_y()
+            .child(el().grow(1.0).h(4.0).radius(2.0).fill(t::TRACK).child(el().h(4.0).w_frac(p.down as f32 / fastest as f32).radius(2.0).fill(t::BLUE)))
+            .child(row().w(68.0).justify_end().child(dim(if p.down == 0 { "—".into() } else { speed(p.down) }, t::BLUE_TEXT)));
+        let per_piece = if p.pieces == 0 { "—".to_owned() } else { format!("{:.1} s", p.piece_ms as f32 / 1000.0) };
         list = list.child(
             row()
                 .w_full()
@@ -212,14 +342,24 @@ fn peers(s: &State) -> El {
                 .px(16.0)
                 .gap(12.0)
                 .center_y()
-                .child(text(p.addr.clone()).font(t::MONO).color(t::TEXT_2).w(250.0).truncate())
-                .child(text(if p.client.is_empty() { "—".to_owned() } else { p.client.clone() }).font(t::BODY).color(t::TEXT_2).grow(1.0).truncate())
-                .child(text(p.state.clone()).font(t::SMALL).color(t::MUTED).w(80.0))
-                .child(row().w(90.0).justify_end().child(text(size(p.downloaded)).font(t::SMALL).color(t::BLUE_TEXT)))
-                .child(row().w(90.0).justify_end().child(text(size(p.uploaded)).font(t::SMALL).color(t::GREEN_TEXT))),
+                .hover(t::HOVER)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(state_dot(&p.state)).help(p.state.clone()))
+                .child(text(p.addr.clone()).font(t::MONO).color(t::TEXT_2).w(220.0).truncate().selectable(true))
+                .child(text(if p.client.is_empty() { "—".to_owned() } else { p.client.clone() }).font(t::BODY).color(t::TEXT_2).grow(1.0).min_w(0.0).truncate())
+                .child(badge)
+                .child(down)
+                .child(row().w(68.0).justify_end().child(dim(if p.up == 0 { "—".into() } else { speed(p.up) }, t::GREEN_TEXT)))
+                .child(row().w(70.0).justify_end().child(dim(size(p.downloaded), t::TEXT_2)))
+                .child(row().w(56.0).justify_end().child(dim(per_piece, t::MUTED)).help("Average time a piece from this peer took")),
         );
     }
-    col().w_full().grow(1.0).min_h(0.0).child(list_head(&[("Address", Some(250.0), false), ("Client", None, false), ("State", Some(80.0), false), ("Downloaded", Some(90.0), true), ("Uploaded", Some(90.0), true)])).child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(head)
+        .child(list_head(&[("", Some(7.0), false), ("Address", Some(220.0), false), ("Client", None, false), ("", Some(34.0), false), ("Down", Some(130.0), true), ("Up", Some(68.0), true), ("Got", Some(70.0), true), ("Piece", Some(56.0), true)]))
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 fn trackers(s: &State) -> El {
@@ -233,18 +373,25 @@ fn trackers(s: &State) -> El {
     if tor.trackers.is_empty() {
         list = list.child(text("This torrent has no trackers; its peers come from the DHT.").font(t::SMALL).color(t::MUTED));
     }
+    let auto = s.snap.session.auto_trackers;
+    let mut tools = row().w_full().pt(4.0).gap(14.0).center_y();
+    tools = if tor.private {
+        tools.child(text("Private torrent: it only talks to its own tracker, so Torrz adds no public ones.").font(t::SMALL).color(t::MUTED))
+    } else {
+        tools.child(act(
+            row().h(24.0).px(10.0).gap(6.0).radius(6.0).center_y().fill(t::WHITE.alpha(0.09)).hover(t::HOVER).press(t::PRESS).child(text("Add Best Trackers").font(t::SMALL_M).color(t::TEXT)).label("Add the best public trackers").help("The fastest public trackers from newTrackon, as they answer from here"),
+            Command::AddTrackers { targets: vec![tor.id.to_string()], urls: Vec::new() },
+        ))
+    };
+    list = list.child(tools.child(super::overlays::checkbox("Add them to new torrents too", auto, Command::AutoTrackers { on: Some(!auto) })));
     list.grow(1.0)
 }
 
 fn pieces(s: &State) -> El {
     let Some(tor) = s.inspected() else { return placeholder("Select a torrent to see its pieces.") };
     let Some(d) = s.snap.detail.as_ref().filter(|d| d.id == tor.id && !d.piece_map.is_empty()) else { return placeholder("No piece map yet.") };
-    let ink = bar_color(tor.state);
-    let mut grid = row().w_full().flex_wrap().gaps(2.0, 2.0);
-    for v in &d.piece_map {
-        let a = *v as f32 / 255.0;
-        grid = grid.child(el().size(9.0, 9.0).radius(1.5).fill(if a <= 0.0 { t::TRACK } else { ink.alpha(0.25 + 0.75 * a) }));
-    }
+    // Only a torrent that is downloading has pieces in flight; a paused one holds still.
+    let grid = super::pieces::piece_map(&d.piece_map, &s.pieces_before, bar_color(tor.state), s.pieces_generation, tor.state == TorrentState::Downloading);
     col()
         .w_full()
         .grow(1.0)
@@ -267,7 +414,11 @@ fn log(s: &State) -> El {
                 .w_full()
                 .gap(10.0)
                 .child(text(l.time.clone()).font(t::MONO).color(t::FAINT))
-                .child(text(if l.origin == Origin::Ui { "ui " } else { "cli" }).font(t::MONO).color(if l.origin == Origin::Ui { t::BLUE_TEXT } else { t::AMBER }))
+                .child(text(format!("{:<5}", l.origin.id())).font(t::MONO).color(match l.origin {
+                    Origin::Ui => t::BLUE_TEXT,
+                    Origin::Cli => t::AMBER,
+                    Origin::Watch => t::GREEN_TEXT,
+                }))
                 .child(text(l.cli.clone()).font(t::MONO).color(t::TEXT_2).truncate().selectable(true))
                 .child(text(format!("→ {}", l.result)).font(t::MONO).color(if l.ok { t::GREEN_TEXT } else { t::RED }).truncate().grow(1.0)),
         );
@@ -284,5 +435,39 @@ pub fn inspector(s: &State) -> El {
         Tab::Pieces => pieces(s),
         Tab::Log => log(s),
     };
-    col().key("inspector").w_full().h(HEIGHT).fill(t::PANEL).border_sides([1.0, 0.0, 0.0, 0.0], t::EDGE).child(tabs(s)).child(body.key(format!("tab-{}", s.tab.id())))
+    col()
+        .key("inspector")
+        .w_full()
+        .h(s.inspector_height())
+        .fill(t::PANEL)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t::EDGE)
+        .child(tabs(s))
+        .child(body.key(format!("tab-{}", s.tab.id())))
+        .child(resize_handle())
+}
+
+/// A strip over the inspector's top edge: dragging it makes the inspector taller or shorter, and
+/// a double click puts it back to its first height. It follows the pointer and runs
+/// `torrz ui inspector --height N` once, where it comes to rest.
+fn resize_handle() -> El {
+    let set = |s: &mut State, h: f32, tx: &mut Tx| {
+        dispatch(s, ui(Ui::Inspector { open: None, height: Some(h as u32) }), Origin::Ui, tx);
+    };
+    el().key("inspector-resize")
+        .pin(Some(0.0), Some(-3.0), Some(0.0), None)
+        .h(7.0)
+        .cursor(Cursor::ResizeNs)
+        .label("Inspector height")
+        .help("Drag to resize · double-click for the usual height")
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => d.data = s.inspector_height(),
+            Phase::Move => s.inspector_h = s.clamp_inspector(d.data - d.dy),
+            Phase::Up if d.cancelled() => s.inspector_h = d.data,
+            Phase::Up => {
+                if s.inspector_h != d.data {
+                    set(s, s.inspector_h, tx);
+                }
+            }
+        })
+        .on_double_press_tx(move |s: &mut State, tx: &mut Tx| set(s, INSPECTOR_DEFAULT, tx))
 }
