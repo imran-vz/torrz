@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use rune::{El, ScrollSpec, Shape, canvas, col, el, row, text};
+use rune::{El, Easing, LineCap, LoopSpec, Path, ScrollSpec, Shape, canvas, col, el, row, text};
 use torrz_core::command::FileColumn;
 use torrz_core::model::{eta, size, speed};
 use torrz_core::{Command, Detail, Peer, Torrent, TorrentState, TrackerStatus, Ui};
@@ -68,24 +68,80 @@ fn piece_bar(tor: &Torrent, d: Option<&Detail>, cells: usize, h: f32) -> El {
     bar
 }
 
-fn graph(history: &VecDeque<(u64, u64)>, down: u64, up: u64) -> El {
-    let peak = history.iter().map(|(d, u)| (*d).max(*u)).max().unwrap_or(0).max(64 * 1024) as f32 * 1.15;
+/// A smooth curve through `p` (x increasing): a monotone cubic (Fritsch–Carlson), which bends
+/// between samples but never swings past them, so a speed never dips below zero or overshoots
+/// a peak it didn't reach.
+fn smooth(p: &[[f32; 2]]) -> Path {
+    let mut path = Path::new().move_to(p[0]);
+    let n = p.len();
+    if n < 2 {
+        return path;
+    }
+    let slope: Vec<f32> = p.windows(2).map(|w| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0])).collect();
+    let mut m = vec![0.0f32; n];
+    m[0] = slope[0];
+    m[n - 1] = slope[n - 2];
+    for i in 1..n - 1 {
+        // A turning point stays flat; elsewhere the tangent averages its two sides.
+        m[i] = if slope[i - 1] * slope[i] <= 0.0 { 0.0 } else { (slope[i - 1] + slope[i]) / 2.0 };
+    }
+    for i in 0..n - 1 {
+        if slope[i] == 0.0 {
+            (m[i], m[i + 1]) = (0.0, 0.0);
+            continue;
+        }
+        let (a, b) = (m[i] / slope[i], m[i + 1] / slope[i]);
+        let r = a * a + b * b;
+        if r > 9.0 {
+            let k = 3.0 / r.sqrt();
+            (m[i], m[i + 1]) = (k * a * slope[i], k * b * slope[i]);
+        }
+    }
+    for i in 0..n - 1 {
+        let ([x0, y0], [x1, y1]) = (p[i], p[i + 1]);
+        let third = (x1 - x0) / 3.0;
+        path = path.cubic_to([x0 + third, y0 + m[i] * third], [x1 - third, y1 - m[i + 1] * third], [x1, y1]);
+    }
+    path
+}
+
+/// The speed graph. Snapshots come a second apart; each one draws the line a sample wider than
+/// the plot, newest sample just past its right edge, and slides it left by that sample over the
+/// next second, so the line scrolls steadily instead of stepping. `generation` names the
+/// snapshot, and a new one replays the slide.
+fn graph(history: &VecDeque<(u64, u64)>, generation: u64, down: u64, up: u64) -> El {
+    let step = GRAPH_W / (HISTORY - 1) as f32;
+    let wide = GRAPH_W + step;
+    let max = |v: &(u64, u64)| v.0.max(v.1);
+    let drawn = history.len().min(HISTORY + 1);
+    let gone = history.len() - drawn;
+    let seen = history.iter().skip(gone).map(max).max().unwrap_or(0).max(64 * 1024);
+    // A spike that scrolled off still holds the scale up, less each second, so the line eases
+    // back up to fill the plot instead of jumping the moment the spike leaves.
+    let fading = history.iter().take(gone).rev().enumerate().map(|(age, v)| max(v) as f32 * (1.0 - (age + 1) as f32 / (gone + 1) as f32));
+    let top = fading.fold(seen as f32, f32::max) * 1.15;
     let line = |pick: fn(&(u64, u64)) -> u64| -> Vec<[f32; 2]> {
-        let off = HISTORY - history.len();
-        history.iter().enumerate().map(|(i, v)| [(off + i) as f32 / (HISTORY - 1) as f32 * GRAPH_W, GRAPH_H - 1.0 - pick(v) as f32 / peak * (GRAPH_H - 4.0)]).collect()
+        history.iter().skip(gone).enumerate().map(|(i, v)| [wide - (drawn - 1 - i) as f32 * step, GRAPH_H - 1.0 - pick(v) as f32 / top * (GRAPH_H - 4.0)]).collect()
     };
-    let mut shape = Shape::new();
-    for g in 1..4 {
+    let rules = (1..4).fold(Shape::new(), |s, g| {
         let y = GRAPH_H * g as f32 / 4.0;
-        shape = shape.stroke(vec![[0.0, y], [GRAPH_W, y]], 1.0, t::WHITE.alpha(0.05));
-    }
-    if history.len() > 1 {
+        s.stroke(vec![[0.0, y], [GRAPH_W, y]], 1.0, t::WHITE.alpha(0.05))
+    });
+    let mut shape = Shape::new();
+    if drawn > 1 {
         let d = line(|v| v.0);
-        let mut area = d.clone();
-        area.push([GRAPH_W, GRAPH_H]);
-        area.push([d[0][0], GRAPH_H]);
-        shape = shape.fill(area, t::BLUE.alpha(0.14)).stroke(line(|v| v.1), 1.4, t::GREEN).stroke(d, 1.6, t::BLUE);
+        let area = smooth(&d).line_to([wide, GRAPH_H]).line_to([d[0][0], GRAPH_H]).close();
+        shape = shape
+            .fill_path(&area, t::BLUE.alpha(0.14))
+            .stroke_path(&smooth(&line(|v| v.1)), 1.4, LineCap::Round, t::GREEN)
+            .stroke_path(&smooth(&d), 1.6, LineCap::Round, t::BLUE);
     }
+    let slide = LoopSpec::slide(1.0, [0.0, 0.0], [-step / wide, 0.0]).easing(Easing::LINEAR);
+    let plot = el()
+        .size(GRAPH_W, GRAPH_H)
+        .clip_fade(16.0, 0.0, 0.0, 0.0)
+        .child(canvas(rules).size(GRAPH_W, GRAPH_H).pin(Some(0.0), Some(0.0), None, None))
+        .child(canvas(shape).key(format!("graph-line-{generation}")).size(wide, GRAPH_H).pin(Some(0.0), Some(0.0), None, None).looping(slide).loop_times(1));
     col()
         .key("graph")
         .w(GRAPH_W + 24.0)
@@ -103,9 +159,9 @@ fn graph(history: &VecDeque<(u64, u64)>, down: u64, up: u64) -> El {
                 .child(text(format!("↓ {}", speed(down).replace('—', "0 B/s"))).font(t::SMALL_M).color(t::BLUE_TEXT))
                 .child(text(format!("↑ {}", speed(up).replace('—', "0 B/s"))).font(t::SMALL_M).color(t::GREEN_TEXT))
                 .child(el().grow(1.0))
-                .child(text(format!("peak {}", speed((peak / 1.15) as u64))).font(t::SMALL).color(t::MUTED)),
+                .child(text(format!("peak {}", speed(seen))).font(t::SMALL).color(t::MUTED)),
         )
-        .child(canvas(shape).size(GRAPH_W, GRAPH_H))
+        .child(plot)
 }
 
 fn general(s: &State, compact: bool) -> El {
@@ -114,7 +170,7 @@ fn general(s: &State, compact: bool) -> El {
         let left = col().grow(1.0).min_w(0.0).gap(8.0).child(text("No torrent selected").font(t::HEAD).color(t::TEXT)).child(
             text("Select a torrent to see its pieces, files and peers. The graph shows the whole session.").font(t::BODY).color(t::MUTED).wrap(),
         );
-        return row().w_full().h(200.0).px(16.0).py(14.0).gap(22.0).child(left).child(graph(&s.session_history, ss.down, ss.up));
+        return row().w_full().h(200.0).px(16.0).py(14.0).gap(22.0).child(left).child(graph(&s.session_history, s.history_generation, ss.down, ss.up));
     };
     let d = s.snap.detail.as_ref().filter(|d| d.id == tor.id);
     let have = d.map(|d| d.pieces_have).unwrap_or(0);
@@ -142,7 +198,7 @@ fn general(s: &State, compact: bool) -> El {
                 .child(grid([kv("Ratio", format!("{:.2}", tor.ratio())), kv("Peers", format!("{} of {}", tor.peers_live, tor.peers_seen)), kv("Time left", eta(tor.eta_secs))]))
                 .child(grid([kv("Pieces", format!("{have} of {}", tor.pieces)), kv("Save to", tor.save_path.clone()), kv("Hash", format!("{}…{}", &tor.hash[..4.min(tor.hash.len())], &tor.hash[tor.hash.len().saturating_sub(4)..]))])),
         );
-    let chart = graph(&s.torrent_history.1, tor.down, tor.up);
+    let chart = graph(&s.torrent_history.1, s.history_generation, tor.down, tor.up);
     if compact {
         col().w_full().px(16.0).py(14.0).gap(16.0).child(left.w_full()).child(chart.h(172.0))
     } else {

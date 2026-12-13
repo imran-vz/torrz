@@ -311,7 +311,11 @@ pub struct Toast {
     pub until: f64,
 }
 
+/// Samples across the speed graph.
 pub const HISTORY: usize = 90;
+/// Samples kept past the graph's left edge: one sliding out of view, then the ones whose
+/// speeds still hold the graph's scale up as they fade (see `view::inspector::graph`).
+pub const HISTORY_KEPT: usize = HISTORY + 1 + 20;
 
 pub struct State {
     pub backend: Arc<Backend>,
@@ -345,6 +349,8 @@ pub struct State {
     /// (down, up) samples, newest last: the session's, and the inspected torrent's.
     pub session_history: VecDeque<(u64, u64)>,
     pub torrent_history: (u64, VecDeque<(u64, u64)>),
+    /// A count of the snapshots sampled into the histories: each one scrolls the graph anew.
+    pub history_generation: u64,
     pub demo: bool,
     pub icon: IconStyle,
     /// Whether magnet links open in Torrz; `None` when that can't be changed from here.
@@ -397,6 +403,7 @@ impl State {
             toast: None,
             session_history: VecDeque::new(),
             torrent_history: (0, VecDeque::new()),
+            history_generation: 0,
             demo,
             icon: IconStyle::Auto,
             magnet_default: crate::handler::magnet_is_default(),
@@ -477,6 +484,7 @@ impl State {
         }
         self.downloading = self.snap.torrents.iter().filter(|t| downloading(t)).map(|t| t.id).collect();
         self.recompute_rows();
+        self.history_generation += 1;
         push(&mut self.session_history, (self.snap.session.down, self.snap.session.up));
         match self.inspected().map(|t| (t.id, t.down, t.up)) {
             Some((id, d, u)) => {
@@ -662,7 +670,7 @@ fn downloading(t: &Torrent) -> bool {
 
 fn push(h: &mut VecDeque<(u64, u64)>, v: (u64, u64)) {
     h.push_back(v);
-    while h.len() > HISTORY {
+    while h.len() > HISTORY_KEPT {
         h.pop_front();
     }
 }
