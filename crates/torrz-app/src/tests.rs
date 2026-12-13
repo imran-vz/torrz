@@ -379,8 +379,8 @@ fn the_piece_map_remembers_what_just_arrived() {
     settle(&mut rt);
     assert_eq!(rt.state.pieces_generation, generation + 1);
     assert_eq!(rt.state.pieces_before, was, "the map as it was, for the flash");
-    let tile = format!("piece-new-{}-{}", generation + 1, i / 10);
-    assert!(rt.find(&tile).is_some(), "the cell that filled flashes ({tile})");
+    let flashing = (0..200).any(|row| rt.find(&format!("piece-new-{}-{row}", generation + 1)).is_some());
+    assert!(flashing, "the cell that filled flashes");
 
     // The same map again changes nothing.
     let same = rt.state.snap.clone();
@@ -506,10 +506,14 @@ fn short_inspector_keeps_every_tab_reachable() {
     right_click(&mut rt, "general-scroll");
     check_popup(&rt, "torrz reveal 1");
     rt.resolve_popup(None).unwrap();
-    for (tab, viewport) in [("peers", "peers-1"), ("pieces", "pieces-1"), ("trackers", "trackers-1")] {
+    for (tab, viewport) in [("peers", "peers-1"), ("trackers", "trackers-1")] {
         click(&mut rt, &format!("torrz ui tab {tab}"));
         scroll_to_end(&mut rt, viewport);
     }
+    // The piece map shrinks to the pane instead of scrolling.
+    click(&mut rt, "torrz ui tab pieces");
+    assert!(rt.find("piece-tile-0").is_some());
+    assert_eq!(rt.scroll_at_bottom("piece-area"), Some(true), "the piece map fits a short pane");
     // Leave more than a viewport of log entries, even with a small system font.
     for tab in ["files", "peers", "general", "trackers", "log"] {
         click(&mut rt, &format!("torrz ui tab {tab}"));
@@ -598,4 +602,68 @@ fn the_files_tab_is_a_tree_of_folders_that_fold() {
     click(&mut rt, "torrent-10");
     assert_eq!(rt.state.open_folders(), ["Project.Gutenberg.DVD.2026"]);
     assert!(rt.find("torrz files 10 --skip 0").is_some());
+}
+
+/// A snapshot in which `f` has changed every torrent, run through the window as the engine
+/// thread delivers one.
+fn deliver(rt: &mut Runtime<State>, f: impl Fn(&mut torrz_core::Torrent)) {
+    let mut snap = rt.state.snap.clone();
+    snap.torrents.iter_mut().for_each(f);
+    rt.update(move |s, tx| {
+        s.set_snapshot(snap);
+        s.quit_if_done(tx);
+    });
+}
+
+#[test]
+fn quit_when_done_quits_once_the_last_download_completes() {
+    let mut rt = runtime();
+    assert!(!rt.state.quit_when_done, "off at launch");
+    run(&mut rt, Command::Ui(Ui::QuitWhenDone { on: None }));
+    assert!(rt.state.quit_when_done);
+    assert!(rt.find("torrz ui quit-when-done off").is_some(), "the status bar says so and turns it off");
+
+    // One download completes while others carry on: keep running.
+    deliver(&mut rt, |t| {
+        if t.id == 3 {
+            t.state = TorrentState::Seeding;
+            t.done = t.size;
+        }
+    });
+    assert_eq!(rt.shell_request, None);
+
+    // The rest complete or are paused, so nothing is downloading: quit, once.
+    deliver(&mut rt, |t| match t.state {
+        TorrentState::Downloading | TorrentState::Queued => t.state = TorrentState::Seeding,
+        TorrentState::Checking => t.state = TorrentState::Paused,
+        _ => {}
+    });
+    assert_eq!(rt.shell_request, Some(rune::Shell::Quit));
+    assert!(!rt.state.quit_when_done, "it fires once");
+    assert_eq!(rt.state.log.back().map(|l| l.cli.as_str()), Some("torrz ui window quit"));
+}
+
+#[test]
+fn quit_when_done_ignores_downloads_that_stop_without_completing() {
+    let mut rt = runtime();
+    run(&mut rt, Command::Ui(Ui::QuitWhenDone { on: Some(true) }));
+    // Every download paused or removed: nothing completed, so Torrz stays.
+    deliver(&mut rt, |t| {
+        if matches!(t.state, TorrentState::Downloading | TorrentState::Queued | TorrentState::Checking) {
+            t.state = TorrentState::Paused;
+        }
+    });
+    assert_eq!(rt.shell_request, None);
+    assert!(rt.state.quit_when_done, "still waiting for a download to finish");
+
+    // Turned off, a completed download changes nothing.
+    run(&mut rt, Command::Ui(Ui::QuitWhenDone { on: Some(false) }));
+    deliver(&mut rt, |t| {
+        if t.state == TorrentState::Paused {
+            t.state = TorrentState::Downloading;
+        }
+    });
+    deliver(&mut rt, |t| t.state = TorrentState::Seeding);
+    assert_eq!(rt.shell_request, None);
+    assert!(rt.find("torrz ui quit-when-done off").is_none());
 }

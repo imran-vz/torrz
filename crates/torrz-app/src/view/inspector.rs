@@ -58,11 +58,8 @@ fn piece_bar(tor: &Torrent, d: Option<&Detail>, cells: usize, h: f32) -> El {
     let mut bar = row().w_full().h(h).radius(3.0).clip_rounded(3.0).fill(t::TRACK);
     match d.filter(|d| d.id == tor.id && !d.piece_map.is_empty()) {
         Some(d) => {
-            let n = d.piece_map.len();
-            for c in 0..cells.min(n) {
-                let (lo, hi) = (c * n / cells.min(n), ((c + 1) * n / cells.min(n)).max(c * n / cells.min(n) + 1));
-                let avg = d.piece_map[lo..hi.min(n)].iter().map(|v| *v as u32).sum::<u32>() as f32 / (hi.min(n) - lo) as f32 / 255.0;
-                bar = bar.child(el().grow(1.0).h_full().fill(ink.alpha(avg)));
+            for level in super::pieces::regroup(&d.piece_map, cells) {
+                bar = bar.child(el().grow(1.0).h_full().fill(ink.alpha(level as f32 / 255.0)));
             }
         }
         // No piece map yet: a plain progress bar says the same thing more coarsely.
@@ -502,11 +499,19 @@ fn trackers(s: &State) -> El {
     panel
 }
 
-fn pieces(s: &State) -> El {
+/// The pane the piece map fills, as the last layout measured it.
+pub const PIECE_AREA: &str = "piece-area";
+
+fn pieces(s: &State, area: Option<[f32; 2]>) -> El {
     let Some(tor) = s.inspected() else { return placeholder("Select a torrent to see its pieces.") };
     let Some(d) = s.snap.detail.as_ref().filter(|d| d.id == tor.id && !d.piece_map.is_empty()) else { return placeholder("No piece map yet.") };
+    // Until the pane has been measured, a guess that fits the smallest inspector.
+    let [w, h] = area.unwrap_or([480.0, 60.0]);
+    let grid = super::pieces::fit(w, h, d.piece_map.len());
     // Only a torrent that is downloading has pieces in flight; a paused one holds still.
-    let grid = super::pieces::piece_map(&d.piece_map, &s.pieces_before, bar_color(tor.state), s.pieces_generation, tor.state == TorrentState::Downloading);
+    let map = super::pieces::piece_map(&d.piece_map, &s.pieces_before, grid, bar_color(tor.state), s.pieces_generation, tor.state == TorrentState::Downloading);
+    let per = (tor.pieces as usize).div_ceil(grid.cells);
+    let each = if per <= 1 { "each cell is one piece".to_string() } else { format!("each cell is about {per} pieces") };
     col()
         .w_full()
         .grow(1.0)
@@ -514,8 +519,8 @@ fn pieces(s: &State) -> El {
         .px(16.0)
         .py(12.0)
         .gap(10.0)
-        .child(text(format!("{} of {} pieces · each cell is about {} pieces", d.pieces_have, tor.pieces, (tor.pieces as usize).div_ceil(d.piece_map.len().max(1)))).font(t::SMALL).color(t::MUTED))
-        .child(scroll(format!("pieces-{}", tor.id), grid))
+        .child(text(format!("{} of {} pieces · {each}", d.pieces_have, tor.pieces)).font(t::SMALL).color(t::MUTED))
+        .child(scroll(PIECE_AREA.into(), map))
 }
 
 fn log(s: &State) -> El {
@@ -541,13 +546,14 @@ fn log(s: &State) -> El {
     split::scroll_bar(col().key("log").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(list))
 }
 
-pub fn inspector(s: &State, max: f32, compact: bool) -> El {
+/// `piece_area` is the size of the pane the piece map fills, when the Pieces tab is showing.
+pub fn inspector(s: &State, max: f32, compact: bool, piece_area: Option<[f32; 2]>) -> El {
     let body = match s.tab {
         Tab::General => scroll("general-scroll".into(), general(s, compact)).on_secondary_press(menu::selection),
         Tab::Files => files(s).on_secondary_press(menu::selection),
         Tab::Peers => peers(s, compact),
         Tab::Trackers => trackers(s).on_secondary_press(menu::selection),
-        Tab::Pieces => pieces(s).on_secondary_press(menu::selection),
+        Tab::Pieces => pieces(s, piece_area).on_secondary_press(menu::selection),
         Tab::Log => log(s),
     };
     col()

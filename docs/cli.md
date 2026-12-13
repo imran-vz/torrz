@@ -270,6 +270,7 @@ lines, the toast, the icon style, and the last twenty log lines.
   "toast": null,
   "icon": "auto",
   "magnet_default": false,
+  "quit_when_done": false,
   "demo": true,
   "log": [
     { "time": "02:19:33", "from": "cli", "command": "torrz ui select 1", "result": "selected 1 torrent", "ok": true }
@@ -303,6 +304,7 @@ outside the current view clears the filter and search so the selection is visibl
 | `torrz ui copy-tracker <target> <host>` | Copies and prints a tracker host from this torrent |
 | `torrz ui icon <style>` | The Dock icon while Torrz runs: `auto` (follows the system), `light` or `dark` |
 | `torrz ui window <action>` | `show`, `hide` (torrents keep running), `minimize` or `quit` |
+| `torrz ui quit-when-done [on\|off]` | Quits Torrz once every download is complete, as `torrz ui window quit` would. With neither, it toggles. It waits for at least one download to finish after you turn it on, so pausing or removing the last one doesn't quit. Paused and failed torrents aren't waited for. It turns itself off after quitting and is off at each launch |
 | `torrz ui copy <what> <target>` | Copies and prints the torrent's `name`, `hash`, save folder (`path`) or `magnet` link |
 | `torrz ui default-app` | Asks macOS to open magnet links with Torrz. macOS asks you to confirm, and the answer arrives as a toast. `magnet_default` in `torrz ui state` says whether it does (`null` when Torrz isn't running from its app bundle) |
 

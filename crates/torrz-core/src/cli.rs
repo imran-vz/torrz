@@ -296,6 +296,8 @@ pub enum UiSub {
         /// Hiding closes the window and keeps the torrents running; quit stops them.
         action: String,
     },
+    /// Quit Torrz once every download is complete; with no argument, toggle.
+    QuitWhenDone(Toggle),
     /// The app's icon: auto (follows the system), light or dark.
     Icon {
         /// Which version of the icon the Dock shows while Torrz runs.
@@ -364,6 +366,7 @@ impl Sub {
                 UiSub::TrackerFilter { status } => Ui::TrackerFilter { status },
                 UiSub::CopyTracker { target, host } => Ui::CopyTracker { target, host },
                 UiSub::Window { action } => Ui::Window { action },
+                UiSub::QuitWhenDone(t) => Ui::QuitWhenDone { on: OnOff::get(t.state) },
                 UiSub::Icon { style } => Ui::Icon { style },
                 UiSub::DefaultApp => Ui::DefaultApp,
                 UiSub::Copy { what, target } => Ui::Copy { what, target },
@@ -483,6 +486,8 @@ mod tests {
             Ui::TrackerFilter { status: Some(crate::TrackerStatus::Inactive) },
             Ui::CopyTracker { target: "2".into(), host: "tracker.example".into() },
             Ui::Window { action: "hide".into() },
+            Ui::QuitWhenDone { on: None },
+            Ui::QuitWhenDone { on: Some(true) },
             Ui::Icon { style: "dark".into() },
             Ui::DefaultApp,
             Ui::Copy { what: "magnet".into(), target: "3".into() },

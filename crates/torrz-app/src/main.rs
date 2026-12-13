@@ -96,6 +96,7 @@ fn run_engine(backend: &Backend, shared: &Shared, handle: &AppHandle<State>, cmd
     handle.update(move |s: &mut State, tx| {
         s.finish(&c, &r, origin, tx);
         s.set_snapshot(snap);
+        s.quit_if_done(tx);
     });
     resp
 }
@@ -103,7 +104,10 @@ fn run_engine(backend: &Backend, shared: &Shared, handle: &AppHandle<State>, cmd
 fn refresh(backend: &Backend, shared: &Shared, handle: &AppHandle<State>) {
     let detail = shared.selected.lock().unwrap_or_else(|e| e.into_inner()).last().copied();
     let snap = backend.snapshot(detail);
-    handle.update(move |s: &mut State, _| s.set_snapshot(snap));
+    handle.update(move |s: &mut State, tx| {
+        s.set_snapshot(snap);
+        s.quit_if_done(tx);
+    });
 }
 
 fn main() {
@@ -231,6 +235,10 @@ fn main() {
         }
     }
 
+    // Rune ends the process as soon as the app quits, so nothing after `run` would happen: the
+    // socket goes in its last step instead, and the next start finds no stale file.
+    rune::fast_exit(|| {
+        let _ = std::fs::remove_file(ipc::socket_path());
+    });
     app.run();
-    let _ = std::fs::remove_file(&sock);
 }

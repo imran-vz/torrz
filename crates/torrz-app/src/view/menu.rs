@@ -32,6 +32,7 @@ pub fn background(s: &mut State, at: PointerPress, tx: &mut Tx) {
         .item(item(ui(Ui::Inspector { open: Some(!s.inspector_open), height: None }), if s.inspector_open { "Hide Inspector" } else { "Show Inspector" }))
         .item(item(ui(Ui::InspectorHeight { height: DEFAULT_INSPECTOR_HEIGHT }), "Reset Inspector Height").enabled(s.inspector_height != DEFAULT_INSPECTOR_HEIGHT))
         .separator()
+        .item(item(ui(Ui::QuitWhenDone { on: Some(!s.quit_when_done) }), "Quit When Downloads Finish").checked(s.quit_when_done))
         .item(item(ui(Ui::Palette { open: Some(true), query: None }), "Command Palette…"));
     show(menu, at, tx);
 }

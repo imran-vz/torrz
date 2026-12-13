@@ -167,6 +167,12 @@ pub enum Ui {
     TrackerFilter { status: Option<crate::TrackerStatus> },
     /// `show`, `hide`, `minimize` or `quit`.
     Window { action: String },
+    /// Quit Torrz once the torrents downloading now (and any added later) are complete. Lasts
+    /// until Torrz quits. `None` toggles.
+    QuitWhenDone {
+        #[serde(default)]
+        on: Option<bool>,
+    },
     /// The app's icon: `auto` (follows the system's light or dark appearance), `light` or `dark`.
     Icon { style: String },
     /// Asks the system to open magnet links with Torrz (macOS asks the user to confirm).
@@ -349,6 +355,7 @@ impl Ui {
             Ui::InspectorHeight { height } => format!("inspector-height {height}"),
             Ui::CopyTracker { target, host } => format!("copy-tracker {} {}", quote(target), quote(host)),
             Ui::Window { action } => format!("window {}", quote(action)),
+            Ui::QuitWhenDone { on } => format!("quit-when-done{}", on_off(*on)),
             Ui::Icon { style } => format!("icon {}", quote(style)),
             Ui::DefaultApp => "default-app".into(),
             Ui::Copy { what, target } => format!("copy {} {}", quote(what), quote(target)),

@@ -175,6 +175,12 @@ change or stop it.
 Closing the window leaves the torrents running; quit from the palette or with
 `torrz ui window quit`.
 
+To have Torrz quit once a download is complete, choose "Turn Quit When Downloads Finish On"
+in the palette (or from the right-click menu on empty space, or run
+`torrz ui quit-when-done on`). Torrz waits until nothing is downloading. Paused torrents
+don't count. While it is on, the status bar says "Quits when done". Click that to turn it
+off. The option lasts until Torrz quits.
+
 The app icon has a light and a dark version. It follows the system by default; choose one
 from the palette ("App Icon") or with `torrz ui icon auto|light|dark`.
 

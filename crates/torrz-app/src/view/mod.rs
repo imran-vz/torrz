@@ -91,6 +91,12 @@ fn status_bar(s: &State) -> El {
             ui(Ui::Dialog { name: "watch".into() }),
         ));
     }
+    if s.quit_when_done {
+        bar = bar.child(act(
+            row().gap(5.0).center_y().child(icon(Icon::Power, 12.0, t::AMBER)).child(dim("Quits when done".into()).color(t::AMBER)).label("Quits when every download finishes. Click to keep running").help("Torrz quits when every download finishes. Click to keep it running."),
+            ui(Ui::QuitWhenDone { on: Some(false) }),
+        ));
+    }
     bar = bar.child(el().grow(1.0));
     if s.demo {
         bar = bar.child(text("Demo swarm").font(t::SMALL_M).color(t::AMBER));
@@ -114,7 +120,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(table::toolbar(s, if s.sidebar_open { 0.0 } else { insets.leading }, compact))
         .child(table::table(s, compact));
     if s.inspector_open {
-        main = main.child(inspector::inspector(s, split::max_height(cx), compact));
+        // Read only while the map shows, so resizing the pane re-runs the view only then.
+        let piece_area = matches!(s.tab, crate::state::Tab::Pieces).then(|| cx.layout_size(inspector::PIECE_AREA)).flatten();
+        main = main.child(inspector::inspector(s, split::max_height(cx), compact, piece_area));
     }
     main = main.child(status_bar(s));
 

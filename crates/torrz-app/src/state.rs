@@ -358,6 +358,14 @@ pub struct State {
     /// changed it: the Pieces tab flashes what arrived in between.
     pub pieces_before: Vec<u8>,
     pub pieces_generation: u64,
+    /// Quit once every download is complete (`torrz ui quit-when-done`). Not kept between runs,
+    /// so the next launch can't quit on its own.
+    pub quit_when_done: bool,
+    /// Torrents still getting data at the last snapshot.
+    downloading: HashSet<u64>,
+    /// Whether one of them has completed since `quit_when_done` was turned on: removing or
+    /// pausing the last download is no reason to quit.
+    completed_since: bool,
 }
 
 impl State {
@@ -396,6 +404,9 @@ impl State {
             add_dir: None,
             pieces_before: Vec::new(),
             pieces_generation: 0,
+            quit_when_done: false,
+            downloading: HashSet::new(),
+            completed_since: false,
         };
         s.icon = IconStyle::parse(&s.backend.app_icon()).unwrap_or(IconStyle::Auto);
         let snap = s.backend.snapshot(None);
@@ -460,6 +471,11 @@ impl State {
         if files_changed {
             self.refresh_file_rows();
         }
+        let done = |t: &Torrent| matches!(t.state, TorrentState::Seeding | TorrentState::Completed);
+        if self.quit_when_done && self.downloading.iter().any(|id| self.torrent(*id).is_some_and(done)) {
+            self.completed_since = true;
+        }
+        self.downloading = self.snap.torrents.iter().filter(|t| downloading(t)).map(|t| t.id).collect();
         self.recompute_rows();
         push(&mut self.session_history, (self.snap.session.down, self.snap.session.up));
         match self.inspected().map(|t| (t.id, t.down, t.up)) {
@@ -524,6 +540,18 @@ impl State {
         self.selected = ids;
         self.mirror_selection();
         self.refresh();
+    }
+
+    /// Quits if `quit_when_done` is on, a download has completed and none is left. Runs after
+    /// each snapshot.
+    pub fn quit_if_done(&mut self, tx: &mut Tx) {
+        if self.quit_when_done && self.completed_since && self.downloading.is_empty() {
+            // Once: the quit takes a moment, and more snapshots may arrive meanwhile.
+            self.quit_when_done = false;
+            let r = Response::ok("every download is complete: quitting");
+            self.finish(&Command::Ui(Ui::Window { action: "quit".into() }), &r, Origin::Ui, tx);
+            tx.quit();
+        }
     }
 
     /// Asks for a fresh snapshot (with the inspected torrent's detail).
@@ -622,8 +650,14 @@ impl State {
             "demo": self.demo,
             "icon": self.icon.id(),
             "magnet_default": self.magnet_default,
+            "quit_when_done": self.quit_when_done,
         })
     }
+}
+
+/// Still getting data, so not yet a reason to quit when done. Paused and failed torrents aren't.
+fn downloading(t: &Torrent) -> bool {
+    matches!(t.state, TorrentState::Downloading | TorrentState::Checking | TorrentState::Queued)
 }
 
 fn push(h: &mut VecDeque<(u64, u64)>, v: (u64, u64)) {
@@ -712,6 +746,7 @@ pub fn palette_items(s: &State, query: &str) -> Vec<PaletteItem> {
         let mark = if s.icon == i { " ✓" } else { "" };
         v.push(item(Icon::Panel, "App Icon", format!("App Icon: {}{mark}", i.title()), ui(Ui::Icon { style: i.id().into() })));
     }
+    v.push(item(Icon::Power, "View", format!("Turn Quit When Downloads Finish {}", if s.quit_when_done { "Off" } else { "On" }), ui(Ui::QuitWhenDone { on: Some(!s.quit_when_done) })));
     v.push(item(Icon::Power, "View", "Quit Torrz".into(), ui(Ui::Window { action: "quit".into() })));
     for t in &s.snap.torrents {
         v.push(item(
@@ -777,6 +812,7 @@ pub fn dispatch(s: &mut State, cmd: Command, origin: Origin, tx: &mut Tx) -> Res
                 let r = s.backend.exec(&cmd, &s.selected);
                 s.finish(&cmd, &r, origin, tx);
                 s.refresh();
+                s.quit_if_done(tx);
                 r
             }
             Exec::Worker(w) => {
@@ -1047,6 +1083,22 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
                 _ => anyhow::bail!("no window action {action:?}: show, hide, minimize or quit"),
             }
             Response::ok(format!("window: {action}"))
+        }
+        Ui::QuitWhenDone { on } => {
+            let on = toggle(s.quit_when_done, on);
+            if on && !s.quit_when_done {
+                // Only what completes from now on counts.
+                s.completed_since = false;
+            }
+            s.quit_when_done = on;
+            let msg = match (on, s.downloading.len()) {
+                (false, _) => "Torrz will keep running when downloads finish".to_owned(),
+                (true, 0) => "Torrz will quit when the next download finishes".to_owned(),
+                (true, 1) => "Torrz will quit when this download finishes".to_owned(),
+                (true, n) => format!("Torrz will quit when these {n} downloads finish"),
+            };
+            s.say(&msg, true, tx);
+            Response::ok(msg)
         }
         Ui::Icon { style } => {
             s.icon = IconStyle::parse(&style).ok_or_else(|| anyhow::anyhow!("no icon style {style:?}: auto, light or dark"))?;

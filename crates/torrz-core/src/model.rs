@@ -173,7 +173,8 @@ impl Detail {
     }
 }
 
-pub const PIECE_BUCKETS: usize = 600;
+/// Fine enough that the app can regroup it into as many cells as fill the pane.
+pub const PIECE_BUCKETS: usize = 8192;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionStats {
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn pieces_bucket() {
-        let m = bucket_pieces(|i| i < 1200, 2400);
+        let m = bucket_pieces(|i| i < PIECE_BUCKETS, 2 * PIECE_BUCKETS);
         assert_eq!(m.len(), PIECE_BUCKETS);
         assert_eq!((m[0], m[PIECE_BUCKETS - 1]), (255, 0));
     }
