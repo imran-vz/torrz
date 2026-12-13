@@ -119,14 +119,39 @@ The full list is in the [CLI reference](docs/cli.md), or `torrz --help`.
 | ⌘A | Select every row shown |
 | ⌘1 … ⌘6 | Inspector tab: General, Files, Peers, Trackers, Pieces, Log |
 | ⌘I | Show or hide the inspector |
+| ⌘R | Reveal the inspected torrent in Finder |
 | ⌥⌘S | Show or hide the sidebar |
 | ⌘, | Speed limits |
 | Esc | Close the palette or dialog, then clear the search, then the selection |
 
-Click a row to select it, ⌘-click to add or remove one, ⇧-click to select a range, and
-double-click to show its files in Finder. Right-click a row (or select it and press Shift+F10)
-for its menu: Resume or Pause, Show Files, Reveal in Finder, Copy (name, info hash or magnet
-link), Category, Add Best Trackers and Remove. Each item runs the `torrz` line it names.
+Click to select, ⌘-click to toggle a row, or ⇧-click to select a range. Search and
+sidebar filters drop hidden rows from the selection.
+
+Right-click a torrent or press Shift+F10 with the table focused. Pause, Resume, Category
+and Remove apply to the selection. Copy and Reveal in Finder use the row you right-clicked.
+Right-click empty space or the table header for Add Torrent, sorting and layout options.
+At narrow widths the table leaves out ETA, Ratio and Peers. You can still sort by them.
+
+Drag the divider above the tabs to resize the inspector. Torrz remembers the height.
+Double-click the divider to reset it, or focus it with Tab and use the arrow keys.
+Each tab scrolls separately from the torrent list.
+
+In **Files**, click a folder to expand it. Its checkbox includes or skips everything
+inside. A dash means some files are skipped. Folders come first, with episodes in
+number order. Click File, Progress or Size to sort each level. Click again to reverse it.
+
+Double-click a filename or click the folder button on its right to reveal it in
+Finder. Right-click to copy its path or change whether it downloads.
+
+![Nested folders in the Files tab](design/screens/folders.png)
+
+In **Trackers**, click a count to filter the list. Click the total to see them all.
+**Active** means the last announce succeeded, even if the tracker returned no peers.
+**Inactive** includes failed announces, unsupported trackers and stopped torrents.
+**Waiting** means Torrz hasn't seen a result yet. Right-click a tracker to copy its
+host or find other torrents using it.
+
+![Tracker counts, filters and scrollable tracker list](design/screens/trackers.png)
 
 The Trackers tab has "Add Best Trackers" for the torrent it shows, and a box that gives every
 new torrent the best trackers as it is added (`torrz trackers auto on`). "Best" means:
@@ -167,7 +192,7 @@ from the palette ("App Icon") or with `torrz ui icon auto|light|dark`.
 | What | Where |
 |---|---|
 | Downloads | `~/Downloads` |
-| Settings (limits, categories, icon, watched folder) | `config.json` in the data folder |
+| Settings (limits, categories, icon, watched folder, inspector height) | `config.json` in the data folder |
 | Torrent list and resume data | `session/` in the data folder |
 | Command socket | `torrz.sock` in the data folder |
 
@@ -181,8 +206,8 @@ writes `config.json`.
 - **Windows:** the app may build, but the command socket is Unix-only, so `torrz` cannot
   reach it.
 - **BitTorrent v2**, and piece picking other than in order. Both are librqbit's limits.
-- **Settings:** the download folder (`~/Downloads`) and the listening port (51413) are
-  fixed. `torrz add --dir` saves one torrent elsewhere.
+- **Settings:** the default download folder (`~/Downloads`) and listening port (51413)
+  are fixed. Choose a folder in the Add dialog or use `torrz add --dir` for a torrent.
 - **In the window:** column resizing, a tray icon, and opening a `.torrent` by
   double-clicking it in Finder.
 - **A forced light or dark icon** shows only while Torrz runs; when it is quit, macOS

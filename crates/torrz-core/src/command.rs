@@ -56,7 +56,12 @@ pub enum Command {
         #[serde(default)]
         name: Option<String>,
     },
-    Reveal { target: Target },
+    Reveal {
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<usize>,
+    },
+    CopyFilePath { target: Target, file: usize },
     /// The folder watched for new .torrent files. With nothing set, it reports the current one.
     Watch {
         /// Start watching this folder (replacing the one watched).
@@ -88,6 +93,25 @@ pub enum Command {
         on: Option<bool>,
     },
     Ui(Ui),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum FileColumn {
+    #[default]
+    Name,
+    Progress,
+    Size,
+}
+
+impl FileColumn {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Progress => "progress",
+            Self::Size => "size",
+        }
+    }
 }
 
 /// Commands that move the window itself.
@@ -127,15 +151,29 @@ pub enum Ui {
     Inspector {
         #[serde(default)]
         open: Option<bool>,
+        /// Its height in points; the window keeps it between runs.
+        #[serde(default)]
+        height: Option<u32>,
     },
+    /// Unfolds, folds or toggles a folder in the Files tab of the inspected torrent, named by its
+    /// path inside the torrent (`Season 1`, `Season 1/Extras`).
+    Folder {
+        path: String,
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    FileSort { column: FileColumn, desc: Option<bool> },
+    InspectorHeight { height: u32 },
+    TrackerFilter { status: Option<crate::TrackerStatus> },
     /// `show`, `hide`, `minimize` or `quit`.
     Window { action: String },
     /// The app's icon: `auto` (follows the system's light or dark appearance), `light` or `dark`.
     Icon { style: String },
     /// Asks the system to open magnet links with Torrz (macOS asks the user to confirm).
     DefaultApp,
-    /// Copies a torrent's `name`, `hash` or `magnet` link to the clipboard.
+    /// Copies a torrent's `name`, `hash`, `path` or `magnet` link to the clipboard.
     Copy { what: String, target: Target },
+    CopyTracker { target: Target, host: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -171,6 +209,14 @@ fn quote(s: &str) -> String {
 
 fn join(t: &[Target]) -> String {
     t.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+}
+
+fn sort_flag(desc: Option<bool>) -> &'static str {
+    match desc {
+        Some(true) => " --desc",
+        Some(false) => " --asc",
+        None => "",
+    }
 }
 
 fn on_off(o: Option<bool>) -> &'static str {
@@ -236,7 +282,9 @@ impl Command {
                 Some(n) => format!("category {} --name {}", join(targets), quote(n)),
                 None => format!("category {} --clear", join(targets)),
             },
-            Command::Reveal { target } => format!("reveal {}", quote(target)),
+            Command::Reveal { target, file: None } => format!("reveal {}", quote(target)),
+            Command::Reveal { target, file: Some(index) } => format!("reveal {} --file {index}", quote(target)),
+            Command::CopyFilePath { target, file } => format!("copy-file-path {} {file}", quote(target)),
             Command::Watch { dir, off, trash } => {
                 let mut s = String::from("watch");
                 if let Some(d) = dir {
@@ -277,15 +325,8 @@ impl Ui {
             Ui::Filter { name } => format!("filter {}", quote(name)),
             Ui::Select { targets } => format!("select {}", join(targets)).trim_end().to_owned(),
             Ui::Tab { name } => format!("tab {}", quote(name)),
-            Ui::Sort { column, desc } => format!(
-                "sort {}{}",
-                quote(column),
-                match desc {
-                    Some(true) => " --desc",
-                    Some(false) => " --asc",
-                    None => "",
-                }
-            ),
+            Ui::FileSort { column, desc } => format!("file-sort {}{}", column.id(), sort_flag(*desc)),
+            Ui::Sort { column, desc } => format!("sort {}{}", quote(column), sort_flag(*desc)),
             Ui::Search { query } => format!("search {}", quote(query)),
             Ui::Palette { open, query } => {
                 let mut s = format!("palette{}", on_off(*open));
@@ -301,7 +342,12 @@ impl Ui {
             Ui::Confirm => "confirm".into(),
             Ui::Cancel => "cancel".into(),
             Ui::Sidebar { open } => format!("sidebar{}", on_off(*open)),
-            Ui::Inspector { open } => format!("inspector{}", on_off(*open)),
+            Ui::Inspector { open, height } => format!("inspector{}{}", on_off(*open), height.map(|h| format!(" --height {h}")).unwrap_or_default()),
+            Ui::Folder { path, open } => format!("folder {}{}", quote(path), on_off(*open)),
+            Ui::TrackerFilter { status: Some(status) } => format!("tracker-filter {}", status.id()),
+            Ui::TrackerFilter { status: None } => "tracker-filter".into(),
+            Ui::InspectorHeight { height } => format!("inspector-height {height}"),
+            Ui::CopyTracker { target, host } => format!("copy-tracker {} {}", quote(target), quote(host)),
             Ui::Window { action } => format!("window {}", quote(action)),
             Ui::Icon { style } => format!("icon {}", quote(style)),
             Ui::DefaultApp => "default-app".into(),

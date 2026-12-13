@@ -22,7 +22,7 @@ fn item(s: &State, lead: El, f: Filter) -> El {
         .fill(if on { t::SIDE_ON } else { t::SIDE_ON.alpha(0.0) })
         .hover(t::HOVER)
         .child(el().size(14.0, 14.0).center().child(lead))
-        .child(text(f.title()).font(t::SIDE).color(if on { t::WHITE } else { t::TEXT_2 }).grow(1.0).truncate())
+        .child(text(f.title()).font(t::SIDE).color(if on { t::WHITE } else { t::TEXT_2 }).grow(1.0).min_w(0.0).truncate().help_when_truncated(f.title()))
         .child(text(count.to_string()).font(t::SMALL).color(t::MUTED))
         .label(f.title())
         .checked(on);
@@ -93,6 +93,7 @@ pub fn sidebar(s: &State, leading_inset: f32) -> El {
 
     col()
         .key("sidebar")
+        .on_secondary_press(super::menu::background)
         .w(WIDTH)
         .h_full()
         .gradient(t::SIDE_TOP, t::SIDE_BOTTOM)
@@ -109,6 +110,6 @@ pub fn sidebar(s: &State, leading_inset: f32) -> El {
                 .child(el().grow(1.0))
                 .child(super::tool(Icon::Sidebar, "Hide Sidebar", ui(Ui::Sidebar { open: Some(false) }), true)),
         )
-        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(super::split::scroll_bar(list.key("sidebar-list").scroll(ScrollSpec::default()).grow(1.0).min_h(0.0)))
         .child(footer)
 }

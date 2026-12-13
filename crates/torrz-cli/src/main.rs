@@ -115,6 +115,11 @@ fn print(cmd: &Command, r: &Response) {
                 for f in &d.files {
                     println!("    [{}] {:>2}  {:>9}  {}", if f.included { 'x' } else { ' ' }, f.index, size(f.size), f.path);
                 }
+                println!("  {}", d.tracker_summary());
+                for tracker in &d.trackers {
+                    let port = tracker.port.map(|p| format!(":{p}")).unwrap_or_default();
+                    println!("    {:<8} {}://{}{port}", tracker.status.id(), tracker.protocol, tracker.host);
+                }
                 if !d.peers.is_empty() {
                     println!("  peers:");
                     for p in d.peers.iter().take(12) {
@@ -132,7 +137,7 @@ fn print(cmd: &Command, r: &Response) {
         }
         Command::Ui(Ui::State) => println!("{}", serde_json::to_string_pretty(&r.data).unwrap_or_default()),
         Command::Reveal { .. } => println!("{}", r.data["path"].as_str().unwrap_or(&r.message)),
-        Command::Ui(Ui::Copy { .. }) => println!("{}", r.data.as_str().unwrap_or(&r.message)),
+        Command::Ui(Ui::Copy { .. } | Ui::CopyTracker { .. }) | Command::CopyFilePath { .. } => println!("{}", r.data.as_str().unwrap_or(&r.message)),
         Command::BestTrackers { .. } => {
             let best: Vec<torrz_core::model::RankedTracker> = serde_json::from_value(r.data.clone()).unwrap_or_default();
             for t in best {

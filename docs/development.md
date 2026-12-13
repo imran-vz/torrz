@@ -123,8 +123,8 @@ To update:
 
 1. Pick a revision of `dev` and read Rune's `CHANGELOG.md` between the old one and it.
 2. Check Rune's root `Cargo.toml` at that revision for its current `[patch.crates-io]` list.
-3. Replace the revision everywhere in this repo's `Cargo.toml`: the `rune` dependency and
-   every patch entry. They must all match.
+3. Replace the revision everywhere in this repo's `Cargo.toml`: the `rune` and
+   `rune-kit` dependencies and every patch entry. They must all match.
 4. `cargo test`, then look at a few `--snap` screenshots.
 
 Rune takes issues, not pull requests.

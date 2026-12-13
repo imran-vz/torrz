@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use super::Engine;
-use crate::model::{Detail, FileEntry, Peer, SessionStats, Snapshot, Torrent, TorrentState, bucket_pieces};
+use crate::model::{Detail, FileEntry, Peer, SessionStats, Snapshot, Torrent, TorrentState, TrackerEntry, TrackerStatus, bucket_pieces};
 
 const GB: u64 = 1 << 30;
 const MB: u64 = 1 << 20;
@@ -17,6 +17,18 @@ struct Sim {
     rate_down: u64,
     rate_up: u64,
     files: Vec<(String, u64, bool)>,
+    trackers: Vec<TrackerEntry>,
+}
+
+impl Sim {
+    fn add_tracker(&mut self, url: &str, status: TrackerStatus) {
+        let Ok(url) = url::Url::parse(url) else { return };
+        let Some(host) = url.host_str() else { return };
+        if !self.t.trackers.iter().any(|h| h == host) {
+            self.t.trackers.push(host.into());
+            self.trackers.push(TrackerEntry { host: host.into(), protocol: url.scheme().into(), port: url.port_or_known_default(), status });
+        }
+    }
 }
 
 struct Inner {
@@ -35,12 +47,29 @@ fn sim(id: u64, name: &str, size: u64, pct: u64, state: TorrentState, down: u64,
     let done = size / 100 * pct;
     let files = if name.ends_with(".iso") {
         vec![(name.to_owned(), size - 50 * KB, true), ("SHA256SUMS".into(), KB, true), ("SHA256SUMS.gpg".into(), 833, true), ("release-notes.html".into(), 48 * KB, false)]
-    } else if name.contains('.') && !name.ends_with("2026") {
+    } else if name.starts_with("nasa-apollo") {
+        // Folders in folders, as a season pack or an archive has them, with a loose file beside.
+        let paths = [
+            "Day 1 - Launch/01 Countdown.flac",
+            "Day 1 - Launch/02 Liftoff.flac",
+            "Day 1 - Launch/03 Translunar Injection.flac",
+            "Day 4 - Lunar Orbit/01 Lunar Orbit Insertion.flac",
+            "Day 4 - Lunar Orbit/02 Far Side.flac",
+            "Day 5 - Landing/01 Powered Descent.flac",
+            "Day 5 - Landing/02 The Eagle Has Landed.flac",
+            "Day 5 - Landing/Moonwalk/01 First Step.flac",
+            "Day 5 - Landing/Moonwalk/02 Flag and Plaque.flac",
+            "Day 9 - Splashdown/01 Reentry.flac",
+            "README.txt",
+        ];
+        paths.iter().map(|p| ((*p).to_owned(), if p.ends_with(".txt") { 4 * KB } else { (size - 4 * KB) / 10 }, true)).collect()
+    } else if !name.ends_with("-demo-files") && name.contains('.') && !name.ends_with("2026") {
         vec![(name.to_owned(), size, true)]
     } else {
-        (1..=6).map(|i| (format!("{name}/part-{i:02}.bin"), size / 6, true)).collect()
+        let parts = if name.ends_with("-demo-files") { 36 } else { 6 };
+        (1..=parts).map(|i| (format!("{name}/part-{i:02}.bin"), size / parts, true)).collect()
     };
-    Sim {
+    let mut s = Sim {
         t: Torrent {
             id,
             hash: format!("{:040x}", 0xa41f_0000_9c0e_u128.wrapping_mul(id as u128 * 7919 + 13)),
@@ -58,19 +87,24 @@ fn sim(id: u64, name: &str, size: u64, pct: u64, state: TorrentState, down: u64,
             pieces: (size / (2 * MB)).max(1) as u32,
             save_path: "~/Downloads".into(),
             category: Some(cat.into()),
-            trackers: if tracker.is_empty() { Vec::new() } else { vec![tracker.into()] },
+            trackers: Vec::new(),
             private: false,
         },
         rate_down: down,
         rate_up: up,
         files,
+        trackers: Vec::new(),
+    };
+    if !tracker.is_empty() {
+        s.add_tracker(&format!("https://{tracker}"), TrackerStatus::Active);
     }
+    s
 }
 
 impl DemoEngine {
     pub fn new() -> Self {
         use TorrentState::*;
-        let sims = vec![
+        let mut sims = vec![
             sim(1, "ubuntu-26.10-desktop-amd64.iso", 6_549_825_126, 64, Downloading, 18_400 * KB + 400 * KB, 1_200 * KB + 29 * KB, (48, 312), 0.21, "Linux ISOs", "torrent.ubuntu.com"),
             sim(2, "Sintel.2010.4K.OpenMovie.mkv", 12 * GB + 819 * MB, 31, Downloading, 22 * MB + 717 * KB, 840 * KB, (61, 204), 0.08, "Films", ""),
             sim(3, "archlinux-2026.11.01-x86_64.iso", GB + 307 * MB, 92, Downloading, 6 * MB + 922 * KB, 2 * MB + 102 * KB, (33, 590), 0.64, "Linux ISOs", "tracker.archlinux.org"),
@@ -84,6 +118,15 @@ impl DemoEngine {
             sim(11, "LibreOffice_26.2_MacOS_aarch64.dmg", 312 * MB, 0, Queued, 5 * MB, 100 * KB, (0, 0), 0.0, "Software", ""),
             sim(12, "nasa-apollo-11-flight-journal-audio", 21 * GB + 512 * MB, 100, Completed, 0, 0, (0, 9), 1.0, "Archives", ""),
         ];
+        for i in 2..=24 {
+            let status = match i % 8 {
+                0 => TrackerStatus::Inactive,
+                3 | 6 => TrackerStatus::Waiting,
+                _ => TrackerStatus::Active,
+            };
+            let url = if i % 3 == 0 { format!("https://tracker-{i:02}.example") } else { format!("udp://tracker-{i:02}.example:6969") };
+            sims[0].add_tracker(&url, status);
+        }
         Self(Mutex::new(Inner { sims, next_id: 13, last: Instant::now(), limit_down: None, limit_up: None, frozen: false }))
     }
 
@@ -170,8 +213,15 @@ impl Engine for DemoEngine {
             let front = (total / 12).max(1);
             let map = bucket_pieces(|i| i + front < have || (i < have + front && (i * 2654435761) % 5 < 3 && i < have + front / 2) || (i * 40503) % 97 == 0 && i < have + front * 3, total);
             let included: u64 = s.files.iter().filter(|f| f.2).map(|f| f.1).sum();
+            let mut trackers = s.trackers.clone();
+            if !s.t.state.running() {
+                for tracker in &mut trackers {
+                    tracker.status = TrackerStatus::Inactive;
+                }
+            }
             Detail {
                 id: s.t.id,
+                trackers,
                 files: s
                     .files
                     .iter()
@@ -246,7 +296,9 @@ impl Engine for DemoEngine {
         if let Some(d) = dir {
             s.t.save_path = d.into();
         }
-        s.t.trackers.extend(trackers.iter().filter_map(|u| crate::trackers::host(u)));
+        for url in trackers {
+            s.add_tracker(url, TrackerStatus::Active);
+        }
         g.sims.push(s);
         Ok(id)
     }
@@ -256,10 +308,8 @@ impl Engine for DemoEngine {
         let s = g.find(id)?;
         anyhow::ensure!(!s.t.private, "#{id} is a private torrent");
         let before = s.t.trackers.len();
-        for h in trackers.iter().filter_map(|u| crate::trackers::host(u)) {
-            if !s.t.trackers.contains(&h) {
-                s.t.trackers.push(h);
-            }
+        for url in trackers {
+            s.add_tracker(url, TrackerStatus::Active);
         }
         Ok((id, s.t.trackers.len() - before))
     }
@@ -327,8 +377,10 @@ mod tests {
         e.pause(1).unwrap();
         let t = e.snapshot(None).torrents.into_iter().find(|t| t.id == 1).unwrap();
         assert_eq!((t.state, t.down), (TorrentState::Paused, 0));
+        assert!(e.snapshot(Some(1)).detail.unwrap().trackers.iter().all(|t| t.status == TrackerStatus::Inactive));
         e.resume(1).unwrap();
         assert_eq!(e.snapshot(None).torrents[0].state, TorrentState::Downloading);
+        assert_eq!(e.snapshot(Some(1)).detail.unwrap().tracker_summary(), "24 trackers · 15 active · 3 inactive · 6 waiting");
         assert!(e.pause(99).is_err());
     }
 

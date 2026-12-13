@@ -11,4 +11,4 @@ pub mod trackers;
 
 pub use backend::Backend;
 pub use command::{Command, Response, Ui};
-pub use model::{Detail, FileEntry, Peer, SessionStats, Snapshot, Torrent, TorrentState};
+pub use model::{Detail, FileEntry, Peer, SessionStats, Snapshot, Torrent, TorrentState, TrackerEntry, TrackerStatus};

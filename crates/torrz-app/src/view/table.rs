@@ -6,7 +6,7 @@ use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text, text_input};
 use torrz_core::model::{eta, size, speed};
 use torrz_core::{Command, Torrent, TorrentState, Ui};
 
-use super::{TITLEBAR, act, bar_color, sep, state_color, tool, ui};
+use super::{TITLEBAR, act, bar_color, menu, sep, split, state_color, tool, ui};
 use crate::state::{Column, Origin, State, click_selection, dispatch, row_key};
 use crate::theme::{self as t, Icon, icon};
 
@@ -39,13 +39,13 @@ fn sized(c: Column, e: El) -> El {
     }
 }
 
-pub fn toolbar(s: &State, leading_inset: f32) -> El {
+pub fn toolbar(s: &State, leading_inset: f32, compact: bool) -> El {
     let sel = vec!["selected".to_owned()];
     let any = !s.selected.is_empty();
     let total: u64 = s.rows.iter().map(|&i| s.snap.torrents[i].size).sum();
     let count = s.rows.len();
     let search = row()
-        .w(190.0)
+        .w(if compact { 144.0 } else { 190.0 })
         .h(26.0)
         .ml(8.0)
         .px(8.0)
@@ -68,14 +68,15 @@ pub fn toolbar(s: &State, leading_inset: f32) -> El {
                 .on_edit(|s: &mut State| &mut s.search)
                 .on_input_change(|s: &mut State, _: &mut Tx| s.recompute_rows()),
         );
-    let mut bar = row().key("toolbar").w_full().h(TITLEBAR).pr(12.0).gap(6.0).center_y().fill(t::BAR).border_sides([0.0, 0.0, 1.0, 0.0], t::EDGE).window_drag();
+    let mut bar = row().key("toolbar").w_full().h(TITLEBAR).pr(12.0).gap(6.0).center_y().fill(t::BAR).border_sides([0.0, 0.0, 1.0, 0.0], t::EDGE).window_drag().on_secondary_press(menu::background);
     if s.sidebar_open {
         bar = bar.pl(16.0);
     } else {
         bar = bar.pl(leading_inset.max(12.0) + 4.0).child(tool(Icon::Sidebar, "Show Sidebar", ui(Ui::Sidebar { open: Some(true) }), true));
     }
-    bar.child(text(s.filter.title()).font(t::TITLE).color(t::TEXT).truncate())
-        .child(text(format!("{count} {} · {}", if count == 1 { "item" } else { "items" }, size(total))).font(t::SMALL).color(t::MUTED).ml(2.0))
+    let summary = format!("{count} {} · {}", if count == 1 { "item" } else { "items" }, size(total));
+    bar.child(text(s.filter.title()).font(t::TITLE).color(t::TEXT).truncate().help_when_truncated(s.filter.title()))
+        .child(text(if compact { count.to_string() } else { summary.clone() }).font(t::SMALL).color(t::MUTED).ml(2.0).help(summary))
         .child(el().grow(1.0))
         .child(tool(Icon::Plus, "Add Torrent (⌘O)", ui(Ui::Dialog { name: "add".into() }), true))
         .child(sep())
@@ -85,14 +86,19 @@ pub fn toolbar(s: &State, leading_inset: f32) -> El {
         .child(sep())
         .child(tool(Icon::Sliders, "Speed Limits (⌘,)", ui(Ui::Dialog { name: "limits".into() }), true))
         .child(tool(Icon::Folder, "Watch a Folder", ui(Ui::Dialog { name: "watch".into() }), true))
-        .child(tool(Icon::Panel, if s.inspector_open { "Hide Inspector (⌘I)" } else { "Show Inspector (⌘I)" }, ui(Ui::Inspector { open: Some(!s.inspector_open) }), true))
+        .child(tool(Icon::Panel, if s.inspector_open { "Hide Inspector (⌘I)" } else { "Show Inspector (⌘I)" }, ui(Ui::Inspector { open: Some(!s.inspector_open), height: None }), true))
         .child(tool(Icon::Command, "Command Palette (⌘K)", ui(Ui::Palette { open: Some(true), query: None }), true))
         .child(search)
 }
 
-fn header(s: &State) -> El {
+// Keep names readable at the minimum window width. Hidden columns remain in Sort By.
+fn columns(compact: bool) -> impl Iterator<Item = Column> {
+    Column::ALL.into_iter().filter(move |c| !compact || !matches!(c, Column::Eta | Column::Ratio | Column::Peers))
+}
+
+fn header(s: &State, compact: bool) -> El {
     let mut h = row().key("table-header").w_full().h(24.0).pl(16.0).pr(14.0).gap(GAP).center_y().fill(t::HEADER).border_sides([0.0, 0.0, 1.0, 0.0], t::RULE).role("row");
-    for c in Column::ALL {
+    for c in columns(compact) {
         let sorted = s.sort.filter(|(sc, _)| *sc == c);
         let mut cell = row().h_full().gap(4.0).center_y().child(text(c.title()).font(t::TINY_B).color(if sorted.is_some() { t::TEXT } else { t::MUTED }));
         if let Some((_, desc)) = sorted {
@@ -143,7 +149,7 @@ fn cell(c: Column, tor: &Torrent, selected: bool) -> El {
     sized(c, if left(c) { wrap } else { wrap.justify_end() })
 }
 
-fn torrent_row(s: &State, i: usize) -> El {
+fn torrent_row(s: &State, i: usize, compact: bool) -> El {
     let tor = &s.snap.torrents[s.rows[i]];
     let id = tor.id;
     let selected = s.selected.contains(&id);
@@ -170,13 +176,13 @@ fn torrent_row(s: &State, i: usize) -> El {
             dispatch(s, cmd, Origin::Ui, tx);
         })
         .on_double_press_tx(move |s: &mut State, tx: &mut Tx| {
-            dispatch(s, Command::Reveal { target: id.to_string() }, Origin::Ui, tx);
+            dispatch(s, Command::Reveal { file: None, target: id.to_string() }, Origin::Ui, tx);
         })
         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| super::menu::open(s, id, at, tx));
     if !selected {
         r = r.hover(t::HOVER);
     }
-    for c in Column::ALL {
+    for c in columns(compact) {
         r = r.child(cell(c, tor, selected));
     }
     r
@@ -193,18 +199,21 @@ fn empty(s: &State) -> El {
     col().key("empty").grow(1.0).center().gap(6.0).child(text(title).font(t::HEAD).color(t::TEXT_2)).child(text(hint).font(t::BODY).color(t::MUTED))
 }
 
-pub fn table(s: &State) -> El {
+pub fn table(s: &State, compact: bool) -> El {
     let body = if s.rows.is_empty() {
         empty(s)
     } else {
-        col().key("table-body").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(
-            col()
-                .key("rows")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .virtual_rows(s.rows.len(), ROW, |s: &State, i| Cow::Owned(row_key(s.snap.torrents[s.rows[i]].id)), torrent_row)
-                .virtual_rows_version(s.rows_version),
-        )
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(s.rows.len(), ROW, |s: &State, i| Cow::Owned(row_key(s.snap.torrents[s.rows[i]].id)), move |s, i| torrent_row(s, i, compact))
+            .virtual_rows_version(s.rows_version);
+        split::scroll_bar(col().key("table-body").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(rows))
     };
-    col().key("table").w_full().grow(1.0).min_h(0.0).role("grid").label("Torrents").child(header(s)).child(body)
+    let grid = col().key("table").w_full().grow(1.0).min_h(split::MIN_TABLE_HEIGHT).role("grid").label("Torrents").focusable(true).on_secondary_press(menu::background).child(header(s, compact)).child(body);
+    match s.selected.last() {
+        Some(id) => grid.active_descendant(row_key(*id)),
+        None => grid,
+    }
 }

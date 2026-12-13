@@ -15,6 +15,10 @@ pub enum TorrentState {
 }
 
 impl TorrentState {
+    pub fn running(self) -> bool {
+        matches!(self, Self::Downloading | Self::Seeding | Self::Checking | Self::Queued)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Downloading => "Downloading",
@@ -82,6 +86,34 @@ pub struct RankedTracker {
     pub ms: u32,
 }
 
+/// The last announce on this run. A successful response can contain zero peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackerStatus {
+    Active,
+    Inactive,
+    Waiting,
+}
+
+impl TrackerStatus {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Inactive => "inactive",
+            Self::Waiting => "waiting",
+        }
+    }
+}
+
+/// One configured tracker. Credentials, paths and queries can contain private passkeys.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerEntry {
+    pub host: String,
+    pub protocol: String,
+    pub port: Option<u16>,
+    pub status: TrackerStatus,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub index: usize,
@@ -119,9 +151,26 @@ pub struct Detail {
     pub id: u64,
     pub files: Vec<FileEntry>,
     pub peers: Vec<Peer>,
+    #[serde(default)]
+    pub trackers: Vec<TrackerEntry>,
     /// Piece availability squeezed into at most `PIECE_BUCKETS` cells, each 0 (none) to 255 (all).
     pub piece_map: Vec<u8>,
     pub pieces_have: u32,
+}
+
+impl Detail {
+    pub fn tracker_count(&self, status: TrackerStatus) -> usize {
+        self.trackers.iter().filter(|t| t.status == status).count()
+    }
+
+    pub fn tracker_summary(&self) -> String {
+        let total = self.trackers.len();
+        let noun = if total == 1 { "tracker" } else { "trackers" };
+        let active = self.tracker_count(TrackerStatus::Active);
+        let inactive = self.tracker_count(TrackerStatus::Inactive);
+        let waiting = total - active - inactive;
+        format!("{total} {noun} · {active} active · {inactive} inactive · {waiting} waiting")
+    }
 }
 
 pub const PIECE_BUCKETS: usize = 600;

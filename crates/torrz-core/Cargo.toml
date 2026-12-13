@@ -10,9 +10,16 @@ serde_json.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 librqbit.workspace = true
+# The engine observes this version's announce events. See engine/announces.rs.
+librqbit-tracker-comms = "=9.1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 libc = "0.2"
 clap.workspace = true
 trash = "5.4"
 # Fetching the public tracker list. Both are librqbit's own, with its TLS.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 url = "2"
+
+[dev-dependencies]
+tempfile = "3"

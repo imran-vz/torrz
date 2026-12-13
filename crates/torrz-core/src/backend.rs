@@ -1,15 +1,19 @@
 //! The engine plus what Torrz keeps on top of it: categories, speed limits and their alternates.
 //! Runs every [`Command`] that is not about the window.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Command, Response, Target};
 use crate::engine::Engine;
-use crate::model::{RankedTracker, Snapshot, Torrent, parse_rate};
+use crate::model::{FileEntry, RankedTracker, Snapshot, Torrent, parse_rate};
+
+pub const DEFAULT_INSPECTOR_HEIGHT: u32 = 244;
+pub const MIN_INSPECTOR_HEIGHT: u32 = 160;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +27,8 @@ pub struct Config {
     pub categories: HashMap<String, String>,
     /// The app icon the user chose: `auto`, `light` or `dark` (empty means `auto`).
     pub app_icon: String,
+    /// User's preferred height in points, before fitting it to the current window.
+    pub inspector_height: Option<u32>,
     /// The folder watched for new .torrent files.
     pub watch_dir: Option<String>,
     /// Move a watched .torrent file to the Trash once it is added.
@@ -92,6 +98,16 @@ pub fn expand_home(p: &str) -> PathBuf {
         None if p == "~" => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
         None => p.into(),
     }
+}
+
+/// File names from torrent metadata must stay relative to the engine's output folder.
+fn file_path(t: &Torrent, file: &FileEntry) -> anyhow::Result<PathBuf> {
+    let path = Path::new(&file.path);
+    anyhow::ensure!(
+        !file.path.is_empty() && !file.path.contains('\0') && path.components().all(|part| matches!(part, Component::Normal(_))),
+        "torrent {} has an invalid path for file {}", t.id, file.index
+    );
+    Ok(expand_home(&t.save_path).join(path))
 }
 
 /// The local file an `add` source names, or `None` for a magnet link or a URL.
@@ -165,7 +181,9 @@ impl Backend {
 
     fn save(&self) {
         let Some(p) = &self.path else { return };
-        let json = serde_json::to_vec_pretty(&*self.cfg()).unwrap_or_default();
+        // Window, watcher and CLI saves share the same temporary file.
+        let config = self.cfg();
+        let Ok(json) = serde_json::to_vec_pretty(&*config) else { return };
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, p);
@@ -185,6 +203,15 @@ impl Backend {
 
     pub fn set_app_icon(&self, style: &str) {
         self.cfg().app_icon = style.to_owned();
+        self.save();
+    }
+
+    pub fn inspector_height(&self) -> u32 {
+        self.cfg().inspector_height.unwrap_or(DEFAULT_INSPECTOR_HEIGHT).max(MIN_INSPECTOR_HEIGHT)
+    }
+
+    pub fn set_inspector_height(&self, height: u32) {
+        self.cfg().inspector_height = Some(height.max(MIN_INSPECTOR_HEIGHT));
         self.save();
     }
 
@@ -277,9 +304,29 @@ impl Backend {
                 }
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         out.retain(|id| seen.insert(*id));
         Ok(out)
+    }
+
+    /// Single-target commands use the first match, including for `selected` and `all`.
+    pub fn resolve_one(torrents: &[Torrent], target: &str, selected: &[u64]) -> anyhow::Result<u64> {
+        Self::resolve(torrents, &[target.to_owned()], selected)?.into_iter().next().ok_or_else(|| anyhow::anyhow!("no torrents"))
+    }
+
+    fn download_path(&self, id: u64, index: Option<usize>) -> anyhow::Result<PathBuf> {
+        let snap = self.snapshot(Some(id));
+        let t = snap.torrents.iter().find(|t| t.id == id).ok_or_else(|| anyhow::anyhow!("no torrent {id}"))?;
+        let files = snap.detail.filter(|d| d.id == id).map(|d| d.files).unwrap_or_default();
+        match (index, files.as_slice()) {
+            (Some(i), _) => {
+                let file = files.iter().find(|f| f.index == i).ok_or_else(|| anyhow::anyhow!("torrent {id} has no file {i}"))?;
+                file_path(t, file)
+            }
+            (None, [only]) => file_path(t, only),
+            // For a multi-file torrent librqbit's output folder already includes the torrent folder.
+            (None, _) => Ok(expand_home(&t.save_path)),
+        }
     }
 
     /// Runs a command that isn't about the window. `selected` is what `selected` means right now.
@@ -292,7 +339,7 @@ impl Backend {
 
     fn try_exec(&self, cmd: &Command, selected: &[u64]) -> anyhow::Result<Response> {
         let torrents = || self.snapshot(None).torrents;
-        let ids = |t: &[Target]| Self::resolve(&torrents(), t, selected);
+        let one = |target: &str| Self::resolve_one(&torrents(), target, selected);
         let each = |ids: Vec<u64>, verb: &str, f: &dyn Fn(u64) -> anyhow::Result<()>| -> anyhow::Result<Response> {
             for id in &ids {
                 f(*id)?;
@@ -303,7 +350,7 @@ impl Backend {
             Command::List => Response::data("", torrents()),
             Command::Stats => Response::data("", self.snapshot(None).session),
             Command::Show { target } => {
-                let id = ids(std::slice::from_ref(target))?[0];
+                let id = one(target)?;
                 let s = self.snapshot(Some(id));
                 let t = s.torrents.into_iter().find(|t| t.id == id);
                 Response::data("", serde_json::json!({ "torrent": t, "detail": s.detail }))
@@ -314,10 +361,18 @@ impl Backend {
                     false => None,
                 };
                 // A list that can't be had right now only means the torrent keeps its own trackers.
-                let extra: Vec<String> = match self.cfg().auto_trackers {
+                // Release the config lock first. best_trackers checks the cache under the same lock.
+                let auto_trackers = self.cfg().auto_trackers;
+                let extra: Vec<String> = match auto_trackers {
                     true => self.best_trackers(false).map(|b| b.into_iter().map(|t| t.url).collect()).unwrap_or_default(),
                     false => Vec::new(),
                 };
+                // A folder named from a socket or the dialog may start with ~ and may not exist yet.
+                let dir = dir.as_deref().map(expand_home);
+                if let Some(d) = &dir && !self.engine.offline() {
+                    std::fs::create_dir_all(d).with_context(|| format!("cannot create {}", d.display()))?;
+                }
+                let dir = dir.map(|d| d.display().to_string());
                 let id = self.engine.add(source, *paused, dir.as_deref(), &extra)?;
                 if let Some(cat) = category
                     && let Some(t) = torrents().into_iter().find(|t| t.id == id)
@@ -339,8 +394,19 @@ impl Backend {
                 }
                 Response::data(msg, serde_json::json!({ "id": id, "trashed": trashed }))
             }
-            Command::Pause { targets } => each(ids(targets)?, "paused", &|id| self.engine.pause(id))?,
-            Command::Resume { targets } => each(ids(targets)?, "resumed", &|id| self.engine.resume(id))?,
+            Command::Pause { targets } | Command::Resume { targets } => {
+                let ts = torrents();
+                let mut ids = Self::resolve(&ts, targets, selected)?;
+                // librqbit rejects a second pause or start. Skip those rows in a mixed selection.
+                let pause = matches!(cmd, Command::Pause { .. });
+                let eligible: HashSet<_> = ts.iter().filter(|t| t.state.running() == pause).map(|t| t.id).collect();
+                ids.retain(|id| eligible.contains(id));
+                if pause {
+                    each(ids, "paused", &|id| self.engine.pause(id))?
+                } else {
+                    each(ids, "resumed", &|id| self.engine.resume(id))?
+                }
+            }
             Command::Remove { targets, delete_files } => {
                 let ts = torrents();
                 let ids = Self::resolve(&ts, targets, selected)?;
@@ -354,13 +420,10 @@ impl Backend {
                 r
             }
             Command::Files { target, include, skip } => {
-                let id = ids(std::slice::from_ref(target))?[0];
+                let id = one(target)?;
                 let files = self.snapshot(Some(id)).detail.map(|d| d.files).unwrap_or_default();
                 anyhow::ensure!(!files.is_empty(), "torrent {id} has no file list yet");
-                if let Some(bad) = include.iter().chain(skip).find(|i| **i >= files.len()) {
-                    anyhow::bail!("torrent {id} has files 0 to {}, not {bad}", files.len() - 1);
-                }
-                let only: Vec<usize> = files.iter().filter(|f| (f.included || include.contains(&f.index)) && !skip.contains(&f.index)).map(|f| f.index).collect();
+                let only = wanted_files(&files, include, skip).map_err(|bad| anyhow::anyhow!("torrent {id} has no file {bad}"))?;
                 self.engine.set_files(id, &only)?;
                 Response::data(format!("downloading {} of {} files", only.len(), files.len()), &only)
             }
@@ -408,11 +471,16 @@ impl Backend {
                     None => format!("cleared the category of {}", plural(ids.len())),
                 })
             }
-            Command::Reveal { target } => {
-                let ts = torrents();
-                let id = Self::resolve(&ts, std::slice::from_ref(target), selected)?[0];
-                let t = ts.iter().find(|t| t.id == id).ok_or_else(|| anyhow::anyhow!("no torrent {id}"))?;
-                Response::data("", serde_json::json!({ "path": Path::new(&t.save_path).join(&t.name) }))
+            Command::Reveal { target, file } => {
+                let path = self.download_path(one(target)?, *file)?;
+                if !self.engine.offline() {
+                    anyhow::ensure!(path.try_exists()?, "Not on disk: {}", path.display());
+                }
+                Response::data("", serde_json::json!({ "path": path }))
+            }
+            Command::CopyFilePath { target, file } => {
+                let path = self.download_path(one(target)?, Some(*file))?;
+                Response::data("copied file path", path)
             }
             Command::Watch { dir, off, trash } => {
                 let dir = match dir {
@@ -519,6 +587,18 @@ fn plural(n: usize) -> String {
     if n == 1 { "1 torrent".into() } else { format!("{n} torrents") }
 }
 
+/// The file indices to download once `include` and `skip` apply, or the first index the
+/// torrent has no file for. Indices can have gaps where padding files were left out.
+fn wanted_files(files: &[FileEntry], include: &[usize], skip: &[usize]) -> Result<Vec<usize>, usize> {
+    // A folder can change thousands of files in one action.
+    let (include, skip): (HashSet<_>, HashSet<_>) = (include.iter().copied().collect(), skip.iter().copied().collect());
+    let known: HashSet<_> = files.iter().map(|f| f.index).collect();
+    if let Some(&bad) = include.iter().chain(&skip).find(|i| !known.contains(i)) {
+        return Err(bad);
+    }
+    Ok(files.iter().filter(|f| !skip.contains(&f.index) && (f.included || include.contains(&f.index))).map(|f| f.index).collect())
+}
+
 fn rate(r: Option<u64>) -> String {
     r.map(crate::model::speed).unwrap_or_else(|| "unlimited".into())
 }
@@ -541,6 +621,8 @@ mod tests {
         assert_eq!(Backend::resolve(&ts, &["all".into()], &[]).unwrap().len(), 12);
         assert!(Backend::resolve(&ts, &["selected".into()], &[]).is_err());
         assert!(Backend::resolve(&ts, &["77".into()], &[]).is_err());
+        assert_eq!(Backend::resolve_one(&ts, "selected", &[5, 2]).unwrap(), 5);
+        assert!(Backend::resolve_one(&[], "all", &[]).is_err());
     }
 
     #[test]
@@ -549,6 +631,38 @@ mod tests {
         let r = b.exec(&Command::Pause { targets: vec!["all".into()] }, &[]);
         assert!(r.ok, "{}", r.message);
         assert!(b.snapshot(None).torrents.iter().all(|t| matches!(t.state, TorrentState::Paused | TorrentState::Completed)));
+    }
+
+    #[test]
+    fn mixed_selections_only_change_rows_that_need_it() {
+        let b = backend();
+        let selected = vec!["selected".into()];
+        let pause = Command::Pause { targets: selected.clone() };
+        let resume = Command::Resume { targets: selected };
+        assert_eq!(b.exec(&pause, &[9, 1]).data, serde_json::json!([1]));
+        assert_eq!(b.exec(&resume, &[2, 9]).data, serde_json::json!([9]));
+        assert_eq!(b.exec(&resume, &[2, 9]).data, serde_json::json!([]));
+    }
+
+    #[test]
+    fn reveal_uses_the_output_folder_and_file_list() {
+        let b = backend();
+        let reveal = |id: u64, file| b.exec(&Command::Reveal { target: id.to_string(), file }, &[]);
+        let dir = expand_home("~/Downloads");
+        assert_eq!(reveal(1, None).data["path"], serde_json::json!(dir));
+        assert_eq!(reveal(2, None).data["path"], serde_json::json!(dir.join("Sintel.2010.4K.OpenMovie.mkv")));
+        let nested = dir.join("Day 1 - Launch/02 Liftoff.flac");
+        assert_eq!(reveal(12, Some(1)).data["path"], serde_json::json!(nested));
+        let copied = b.exec(&Command::CopyFilePath { target: "12".into(), file: 1 }, &[]);
+        assert_eq!(copied.data, serde_json::json!(nested));
+        assert!(!reveal(1, Some(400)).ok);
+
+        let snap = b.snapshot(Some(1));
+        let mut file = snap.detail.unwrap().files.remove(0);
+        for path in ["", "/outside", "dir/../../outside", "broken\0file"] {
+            file.path = path.into();
+            assert!(file_path(&snap.torrents[0], &file).is_err());
+        }
     }
 
     #[test]
@@ -568,6 +682,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn inspector_height_survives_reopen_and_old_config_files() {
+        let dir = temp_dir("inspector");
+        let path = dir.join("config.json");
+        std::fs::write(&path, br#"{"app_icon":"dark"}"#).unwrap();
+        let open = || Backend::new(Arc::new(DemoEngine::frozen()), Some(path.clone()));
+        let b = open();
+        assert_eq!(b.inspector_height(), DEFAULT_INSPECTOR_HEIGHT);
+        b.set_inspector_height(367);
+        let reopened = open();
+        assert_eq!(reopened.inspector_height(), 367);
+        assert_eq!(reopened.app_icon(), "dark");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Writes a file whose modification time is far enough back to count as settled.
@@ -642,6 +771,17 @@ mod tests {
         let r = b.exec(&Command::Add { source: "magnet:?xt=urn:btih:abc&dn=New".into(), paused: false, dir: None, category: None, trash: false }, &[]);
         assert!(r.ok, "{}", r.message);
         assert_eq!(b.snapshot(None).torrents.last().unwrap().trackers.len(), 5, "a new torrent gets them too");
+    }
+
+    #[test]
+    fn file_selection_goes_by_index_across_padding_gaps() {
+        let file = |index, included| FileEntry { index, path: format!("f{index}"), size: 1, done: 0, included };
+        // Indices 1 and 3 were padding files.
+        let files = [file(0, true), file(2, false), file(4, true)];
+        assert_eq!(wanted_files(&files, &[2], &[4]), Ok(vec![0, 2]));
+        assert_eq!(wanted_files(&files, &[], &[]), Ok(vec![0, 4]));
+        assert_eq!(wanted_files(&files, &[3], &[]), Err(3), "a padding index is no file");
+        assert_eq!(wanted_files(&files, &[], &[5]), Err(5));
     }
 
     #[test]

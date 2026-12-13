@@ -38,7 +38,7 @@ pub enum Sub {
     /// Every torrent.
     #[command(alias = "ls")]
     List,
-    /// One torrent with its files, peers and pieces.
+    /// One torrent with its files, trackers, peers and pieces.
     Show {
         /// An id, an info hash or `selected`.
         target: String,
@@ -127,7 +127,12 @@ pub enum Sub {
     Reveal {
         /// An id, an info hash or `selected`.
         target: String,
+        /// Reveal just this file by its zero-based index from `torrz show`.
+        #[arg(long)]
+        file: Option<usize>,
     },
+    /// Copy the full path of one file, by its index from `torrz show`.
+    CopyFilePath { target: String, file: usize },
     /// Watch a folder and add every .torrent file that appears in it. Alone, says what is watched.
     Watch {
         /// The folder to watch.
@@ -250,8 +255,42 @@ pub enum UiSub {
     Cancel,
     /// Show, hide or toggle the sidebar.
     Sidebar(Toggle),
-    /// Show, hide or toggle the inspector under the table.
-    Inspector(Toggle),
+    /// Show, hide or toggle the inspector under the table, and set its height.
+    Inspector {
+        /// Leave out to toggle (unless --height is given, which alone leaves it as it is).
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+        /// Its height in points; dragging its top edge sets the same thing.
+        #[arg(long)]
+        height: Option<u32>,
+    },
+    /// Unfold, fold or toggle a folder in the Files tab of the inspected torrent.
+    Folder {
+        /// Its path inside the torrent, as the Files tab shows it: `Season 1`, `Season 1/Extras`.
+        #[arg(allow_hyphen_values = true)]
+        path: String,
+        /// Leave out to toggle.
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
+    /// Sort within each folder in the Files tab. Repeat a column to reverse it.
+    FileSort {
+        #[arg(value_enum)]
+        column: crate::command::FileColumn,
+        #[arg(long, conflicts_with = "asc")]
+        desc: bool,
+        #[arg(long)]
+        asc: bool,
+    },
+    /// Set the inspector height in points (minimum 160, default 244).
+    InspectorHeight { height: u32 },
+    /// Show trackers with this announce status. Omit the status to show all.
+    TrackerFilter {
+        #[arg(value_enum)]
+        status: Option<crate::TrackerStatus>,
+    },
+    /// Copy a tracker hostname for this torrent, without credentials.
+    CopyTracker { target: String, host: String },
     /// show, hide, minimize or quit.
     Window {
         /// Hiding closes the window and keeps the torrents running; quit stops them.
@@ -264,9 +303,9 @@ pub enum UiSub {
     },
     /// Make Torrz the app that opens magnet links (macOS asks you to confirm).
     DefaultApp,
-    /// Copy a torrent's name, hash or magnet link to the clipboard (and print it).
+    /// Copy a torrent's name, hash, save path or magnet link to the clipboard (and print it).
     Copy {
-        /// name, hash or magnet.
+        /// name, hash, path or magnet.
         what: String,
         /// An id, an info hash or `selected`.
         target: String,
@@ -295,7 +334,8 @@ impl Sub {
             Sub::Limit { down, up } => Command::Limit { down, up },
             Sub::AltLimits { state } => Command::AltLimits { on: OnOff::get(state) },
             Sub::Category { targets, name, .. } => Command::Category { targets, name },
-            Sub::Reveal { target } => Command::Reveal { target },
+            Sub::Reveal { target, file } => Command::Reveal { target, file },
+            Sub::CopyFilePath { target, file } => Command::CopyFilePath { target, file },
             Sub::Watch { dir, off, trash } => Command::Watch { dir, off, trash: OnOff::get(trash) },
             Sub::Trackers { sub } => match sub {
                 TrackersSub::Best { refresh } => Command::BestTrackers { refresh },
@@ -317,7 +357,12 @@ impl Sub {
                 UiSub::Confirm => Ui::Confirm,
                 UiSub::Cancel => Ui::Cancel,
                 UiSub::Sidebar(t) => Ui::Sidebar { open: OnOff::get(t.state) },
-                UiSub::Inspector(t) => Ui::Inspector { open: OnOff::get(t.state) },
+                UiSub::Inspector { state, height } => Ui::Inspector { open: OnOff::get(state), height },
+                UiSub::Folder { path, state } => Ui::Folder { path, open: OnOff::get(state) },
+                UiSub::FileSort { column, desc, asc } => Ui::FileSort { column, desc: (desc || asc).then_some(desc) },
+                UiSub::InspectorHeight { height } => Ui::InspectorHeight { height },
+                UiSub::TrackerFilter { status } => Ui::TrackerFilter { status },
+                UiSub::CopyTracker { target, host } => Ui::CopyTracker { target, host },
                 UiSub::Window { action } => Ui::Window { action },
                 UiSub::Icon { style } => Ui::Icon { style },
                 UiSub::DefaultApp => Ui::DefaultApp,
@@ -391,7 +436,9 @@ mod tests {
             Command::AltLimits { on: Some(true) },
             Command::Category { targets: t(&["1"]), name: Some("Films".into()) },
             Command::Category { targets: t(&["1"]), name: None },
-            Command::Reveal { target: "2".into() },
+            Command::Reveal { target: "2".into(), file: None },
+            Command::Reveal { target: "2".into(), file: Some(0) },
+            Command::CopyFilePath { target: "2".into(), file: 1 },
             Command::Watch { dir: None, off: false, trash: None },
             Command::Watch { dir: Some("/tmp/a b".into()), off: false, trash: Some(true) },
             Command::Watch { dir: None, off: true, trash: None },
@@ -425,7 +472,16 @@ mod tests {
             Ui::Confirm,
             Ui::Cancel,
             Ui::Sidebar { open: Some(false) },
-            Ui::Inspector { open: None },
+            Ui::Inspector { open: None, height: None },
+            Ui::Inspector { open: Some(true), height: Some(320) },
+            Ui::Inspector { open: None, height: Some(180) },
+            Ui::Folder { path: "Season 1/It's Extras".into(), open: None },
+            Ui::Folder { path: "Season 2".into(), open: Some(false) },
+            Ui::FileSort { column: crate::command::FileColumn::Size, desc: Some(true) },
+            Ui::InspectorHeight { height: 360 },
+            Ui::TrackerFilter { status: None },
+            Ui::TrackerFilter { status: Some(crate::TrackerStatus::Inactive) },
+            Ui::CopyTracker { target: "2".into(), host: "tracker.example".into() },
             Ui::Window { action: "hide".into() },
             Ui::Icon { style: "dark".into() },
             Ui::DefaultApp,

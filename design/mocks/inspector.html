@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Torrz • Inspector and menus</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:var(--foreground, #777);font:14px/1.45 var(--font-sans,system-ui)}h2{font-size:16px;margin:0 0 9px}p{margin:6px 0 12px}
+.mock{background:#202023;color:#c8c8cd;font:12px/1.3 -apple-system,system-ui;border-radius:var(--radius,9px);overflow:hidden;margin-bottom:12px}
+.line,nav,header{display:flex;gap:14px;align-items:center;padding:0 16px;height:27px}
+nav{border-bottom:1px solid #39393e;height:32px;color:#aaaab1;gap:0;padding:0 8px}
+nav span,b{border-radius:5px;color:#fff;background:#3a3a40;padding:4px 9px;font-weight:500}
+nav i{margin-inline:9px;font-style:normal}small{margin-left:auto;font-size:11px;color:#a5a5af}
+.grip{border-top:1px solid #0b0b0c;padding:3px;background:#242427}.grip:after{content:'';display:block;width:34px;height:3px;background:#67676d;border-radius:5px;margin:auto}
+header{background:#1d1d20;color:#eee;height:34px;font-size:11px}.line:nth-child(even){background:#242427}
+em{margin-left:auto;color:#70d6a0;font-style:normal}.off{color:#f3b973}.scroll{border-right:5px solid #62626b;margin:3px}
+aside{width:124px;float:left;margin-right:12px;line-height:27px;padding:5px 10px;background:#29292d;border-right:1px solid #39393e}
+footer{display:flex;gap:12px;padding:8px 16px;align-items:center;border-top:1px solid #39393e;font-size:11px}
+a{color:inherit}ol{margin:4px 0 8px;padding-left:21px}li{margin:4px 0}
+@media(max-width:510px){nav small,.extra{display:none}nav i{margin:0 4px}nav{font-size:11px;padding:0 3px}.line,header,footer{padding:0 9px;gap:7px}footer{height:38px}aside{width:92px;margin-right:3px;font-size:11px}header{font-size:10px}}
+</style>
+<h2>1 &nbsp; Keep counts and actions in view</h2>
+<div class="mock">
+<div class="line" style="background:#2764ab;color:white">Debian 13 • arm64 <small style="color:white">68% &nbsp; ↓ 4.8 MB/s</small></div>
+<div class="grip"></div>
+<nav><i>General</i><i>Files</i><i>Peers</i><span>Trackers</span><i>Pieces</i><i>Log</i><small>torrz show 1</small></nav>
+<header>20 trackers &nbsp; · &nbsp; 15 active &nbsp; · &nbsp; 3 inactive &nbsp; · &nbsp; 2 waiting <small class="extra">DHT &nbsp; 283 nodes</small></header>
+<div class="scroll"><div class="line">tracker.debian.org <em>● &nbsp;Active</em></div>
+<div class="line">tracker.opentrackr.org <em class="off">● &nbsp;Inactive</em></div>
+<div class="line">open.stealth.si <em style="color:#aaaab1">● &nbsp;Waiting</em></div></div>
+<footer><b>Add Best Trackers</b> □ &nbsp;Add to new torrents</footer></div>
+<h2>2 &nbsp; Group trackers by status</h2>
+<div class="mock"><div class="grip"></div><nav><i>General</i><i>Files</i><i>Peers</i><span>Trackers</span><i>Pieces</i><i>Log</i><small>torrz show 1</small></nav>
+<aside>All &nbsp; 20<br>Active &nbsp; 15<br><b>Inactive 3</b><br>Waiting &nbsp; 2</aside>
+<div class="line">tracker.opentrackr.org</div><div class="line">open.stealth.si</div><div class="line">tracker.torrent.eu.org</div><div class="line"><small>Last announce failed</small></div><div style="clear:both"></div></div>
+<h2>3 &nbsp; Put actions beside each file</h2>
+<div class="mock"><div class="grip"></div><nav><i>General</i><span>Files</span><i>Peers</i><i>Trackers</i><i>Pieces</i><i>Log</i><small>torrz show 1</small></nav>
+<header>2 of 3 files selected <small>Progress &nbsp; &nbsp; Size &nbsp; &nbsp; &nbsp; </small></header>
+<div class="line">☑ &nbsp; debian-arm64.iso <small>68% &nbsp; 785 MB</small> ▱</div><div class="line">☑ &nbsp; SHA256SUMS <small>100% &nbsp; 2 kB</small> ▱</div><div class="line">□ &nbsp; README.txt <small>0% &nbsp; 4 kB</small> ▱</div></div>
+<h2>Implementation and checks</h2>
+<ol><li>Use the first layout for Trackers and the third for Files. The divider replaces a fixed height of 244 points. Keep room for the torrent list.</li>
+<li>Read actual announce results. Test failure, success with zero peers and waiting. Keep private tracker credentials out of the display.</li>
+<li>Add menus for empty space and inspector rows. Reveal the exact file. Keep download choices on checkboxes.</li>
+<li>Test with at least 20 trackers, long file lists, mixed selections and a 900 × 560 window. Check command parity and render the demo.</li></ol>
+<p>References &nbsp; <a href="https://developer.apple.com/design/human-interface-guidelines/context-menus">Apple context menus</a> · <a href="https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29">qBittorrent tracker states</a> · <a href="https://github.com/transmission/transmission/issues/1233">Transmission file reveal</a></p>
+</html>

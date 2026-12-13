@@ -1,6 +1,7 @@
 //! Torrz, the window. `torrz-app` opens it on the real engine; `--demo` uses a simulated swarm.
 //! The `torrz` command line reaches it over the socket set up here.
 
+mod files;
 mod handler;
 mod icon;
 mod state;
@@ -40,11 +41,27 @@ pub fn spec() -> AppSpec<State> {
                 scene_select(s);
                 s.palette = Some(state::Palette { query: rune::TextEdit::new("pause"), index: 0 });
             }),
-            ("add", |s| s.dialog = state::Dialog::Add { source: rune::TextEdit::new(""), paused: false, trash: false }),
+            ("add", |s| s.dialog = state::Dialog::Add { source: rune::TextEdit::new(""), dir: rune::TextEdit::new("~/Downloads"), paused: false, trash: false }),
             ("watch", |s| s.dialog = state::Dialog::Watch { dir: rune::TextEdit::new("~/Downloads"), trash: true }),
             ("files", |s| {
                 scene_select(s);
                 s.tab = state::Tab::Files;
+            }),
+            ("many-files", |s| {
+                s.selected = vec![9];
+                s.refresh();
+                s.tab = state::Tab::Files;
+                s.inspector_height = 360;
+            }),
+            // A torrent of folders in folders, one unfolded, one partly skipped, the inspector taller.
+            ("folders", |s| {
+                s.selected = vec![12];
+                s.tab = state::Tab::Files;
+                s.inspector_height = 400;
+                s.backend.exec(&Command::Files { target: "12".into(), include: vec![], skip: vec![8] }, &[]);
+                s.folders.insert((12, "Day 5 - Landing".into()), true);
+                s.folders.insert((12, "Day 5 - Landing/Moonwalk".into()), true);
+                s.refresh();
             }),
             ("peers", |s| {
                 scene_select(s);
@@ -96,6 +113,13 @@ fn main() {
     let headless = args.iter().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--video" | "--out" | "--trace" | "--list-scenes" | "--html" | "--strip"));
     let rune_args: Vec<String> = args.iter().filter(|a| *a != "--demo").cloned().collect();
 
+    let sock = ipc::socket_path();
+    if !headless && ipc::is_running(&sock) {
+        // Bring the current window forward before trying to open its session or bind its port.
+        let _ = ipc::send(&sock, &Command::Ui(Ui::Window { action: "show".into() }));
+        return;
+    }
+
     let dir = backend::app_dir();
     let engine: Arc<dyn Engine> = if headless {
         Arc::new(DemoEngine::frozen())
@@ -117,13 +141,6 @@ fn main() {
     if headless {
         let (b, sh) = (backend.clone(), shared.clone());
         App::new(spec()).init(move || State::new(b, Exec::Inline, sh, true)).titlebar(Titlebar::new(view::TITLEBAR)).args(rune_args).run();
-        return;
-    }
-
-    let sock = ipc::socket_path();
-    if ipc::is_running(&sock) {
-        // One Torrz at a time: bring the running one forward instead.
-        let _ = ipc::send(&sock, &Command::Ui(Ui::Window { action: "show".into() }));
         return;
     }
 
@@ -162,6 +179,7 @@ fn main() {
                         Ok(Job::Run { cmd, selected, origin }) => {
                             run_engine(&backend, &shared, &handle, cmd, selected, origin);
                         }
+                        Ok(Job::SaveInspectorHeight(height)) => backend.set_inspector_height(height),
                         Ok(Job::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => refresh(&backend, &shared, &handle),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }

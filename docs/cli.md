@@ -86,10 +86,21 @@ Sizes are bytes and speeds are bytes a second. `state` is one of `downloading`, 
 
 ### `torrz show <target>`
 
-One torrent with its files, its connected peers and how many pieces it has. With `--json`,
+One torrent with its files, tracker results, connected peers and piece counts. With `--json`,
 `data` is `{"torrent": …, "detail": …}`, where `detail` has `files` (index, path, size,
 bytes done, whether it is included), `peers`, `pieces_have` and `piece_map` (piece
 availability squeezed into at most 600 cells, each 0 to 255).
+
+`torrent.trackers` lists unique hosts. `detail.trackers` lists each configured endpoint
+with `protocol`, `host`, `port` and `status`. It omits URL paths, credentials and queries.
+Two endpoints on the same host can have different results. The text output includes
+totals for all three states.
+
+| Status | Meaning |
+|---|---|
+| `active` | The last announce succeeded, including a reply with zero peers |
+| `inactive` | The torrent is stopped, the endpoint is unsupported, or its last announce failed |
+| `waiting` | No result yet in the current run |
 
 Each peer has `addr`, `client`, `state`, `kind` (`tcp`, `utp` or `socks`), `downloaded` and
 `uploaded` (bytes so far), `down` and `up` (bytes a second, measured between snapshots, so
@@ -105,7 +116,7 @@ magnet links: they contain `&`.
 | Option | Does |
 |---|---|
 | `--paused` | Add it without starting it |
-| `--dir <dir>` | Save it there instead of the download folder |
+| `--dir <dir>` | Save there, creating a subfolder for a multi-file torrent |
 | `--category <name>` | File it under that category |
 | `--trash` | Move the `.torrent` file to the Trash once it is added. Refused for a magnet link or a URL |
 
@@ -117,7 +128,7 @@ The app reads the path, so give it absolute (or starting with `~/`).
 
 ### `torrz pause <targets…>` and `torrz resume <targets…>` (alias `start`)
 
-Pauses or resumes. `data` is the list of ids affected.
+Skips torrents already in the requested state. `data` lists the ids that changed.
 
 ### `torrz rm <targets…> [--delete-files]` (alias `remove`)
 
@@ -136,9 +147,15 @@ indices that will be downloaded.
 Puts torrents in a category, or takes them out of theirs. Categories exist only as long as
 a torrent is in them; there is nothing to create first.
 
-### `torrz reveal <target>`
+### `torrz reveal <target> [--file <index>]`
 
-Shows the torrent's files in Finder (or the system's file manager) and prints their path.
+Selects the download in Finder or the system file manager and prints its path. For a
+multi-file torrent, this selects the output folder. Use `--file 0` to reveal the first
+file inside it. The indices match `torrz show`. A missing file returns an error.
+
+### `torrz copy-file-path <target> <index>`
+
+Copies and prints the file path, even if the download hasn't created the file yet.
 
 ### `torrz watch [<dir>] [--off] [--trash on|off]`
 
@@ -244,6 +261,10 @@ lines, the toast, the icon style, and the last twenty log lines.
   "tab": "general",
   "sidebar": true,
   "inspector": true,
+  "inspector_height": 244,
+  "tracker_filter": null,
+  "file_sort": { "column": "name", "desc": false },
+  "open_folders": [],
   "dialog": null,
   "palette": null,
   "toast": null,
@@ -258,6 +279,9 @@ lines, the toast, the icon style, and the last twenty log lines.
 
 ### List and selection
 
+Filtering or searching removes hidden torrents from the selection. Selecting an id
+outside the current view clears the filter and search so the selection is visible.
+
 | Command | Does |
 |---|---|
 | `torrz ui filter <name>` | Shows one group: `all`, `downloading`, `seeding`, `completed`, `paused`, `errors`, `category:<name>`, `tracker:<host>`, or `tracker:dht` for torrents with no tracker |
@@ -271,10 +295,15 @@ lines, the toast, the icon style, and the last twenty log lines.
 |---|---|
 | `torrz ui tab <name>` | Shows an inspector tab: `general`, `files`, `peers`, `trackers`, `pieces` or `log` (and opens the inspector) |
 | `torrz ui sidebar [on\|off]` | Shows, hides or toggles the sidebar |
-| `torrz ui inspector [on\|off]` | Shows, hides or toggles the inspector |
+| `torrz ui folder <path> [on\|off]` | Expands, collapses or toggles a folder inside the inspected torrent. Quote paths with spaces, such as `'Season 1/Extras'` |
+| `torrz ui file-sort <column> [--asc\|--desc]` | Sorts each folder by `name`, `size` or `progress`. Folders come first. Repeat a column to reverse it |
+| `torrz ui inspector [on\|off] [--height <points>]` | Shows, hides or toggles the inspector. A height alone changes the size without toggling it |
+| `torrz ui inspector-height <points>` | Saves the preferred height (minimum 160, default 244). The window always leaves space for three torrent rows |
+| `torrz ui tracker-filter [active\|inactive\|waiting]` | Shows matching trackers for the inspected torrent. Omit the status to see all. Selecting another torrent resets this filter |
+| `torrz ui copy-tracker <target> <host>` | Copies and prints a tracker host from this torrent |
 | `torrz ui icon <style>` | The Dock icon while Torrz runs: `auto` (follows the system), `light` or `dark` |
 | `torrz ui window <action>` | `show`, `hide` (torrents keep running), `minimize` or `quit` |
-| `torrz ui copy <what> <target>` | Copies a torrent's `name`, `hash` or `magnet` link to the clipboard; `data` is the text |
+| `torrz ui copy <what> <target>` | Copies and prints the torrent's `name`, `hash`, save folder (`path`) or `magnet` link |
 | `torrz ui default-app` | Asks macOS to open magnet links with Torrz. macOS asks you to confirm, and the answer arrives as a toast. `magnet_default` in `torrz ui state` says whether it does (`null` when Torrz isn't running from its app bundle) |
 
 ### Command palette

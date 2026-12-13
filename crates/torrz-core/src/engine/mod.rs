@@ -1,13 +1,14 @@
 //! The torrent engine behind the app. [`rqbit::RqbitEngine`] is the real one; [`demo::DemoEngine`]
 //! is a simulated swarm for tests, screenshots and trying the UI without a network.
 
+mod announces;
 pub mod demo;
 pub mod rqbit;
 
 use crate::model::Snapshot;
 
 pub trait Engine: Send + Sync + 'static {
-    /// Every torrent and the session's totals; `detail` asks for one torrent's files, peers and
+    /// Every torrent and the session's totals; `detail` asks for one torrent's files, peers, trackers and
     /// pieces as well. Cheap enough to call once a second.
     fn snapshot(&self, detail: Option<u64>) -> Snapshot;
     /// A magnet link, an http(s) URL or a path to a `.torrent` file, announced to `trackers` as

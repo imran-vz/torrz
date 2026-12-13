@@ -5,6 +5,7 @@ pub mod menu;
 mod overlays;
 pub mod pieces;
 mod sidebar;
+mod split;
 mod table;
 
 use rune::{Cx, El, KeyEvent, Tx, col, el, row, text};
@@ -65,6 +66,7 @@ fn status_bar(s: &State) -> El {
     let limit = |l: Option<u64>| l.map(speed).unwrap_or_else(|| "∞".into());
     let mut bar = row()
         .key("status-bar")
+        .on_secondary_press(menu::background)
         .w_full()
         .h(24.0)
         .px(14.0)
@@ -103,9 +105,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(t::WHITE);
     crate::icon::sync(s.icon, cx.system_dark());
     let insets = cx.chrome_insets();
-    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().child(table::toolbar(s, if s.sidebar_open { 0.0 } else { insets.leading })).child(table::table(s));
+    let compact = cx.layout_size("main").is_some_and(|[width, _]| width < 850.0);
+    let mut main = col()
+        .key("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(table::toolbar(s, if s.sidebar_open { 0.0 } else { insets.leading }, compact))
+        .child(table::table(s, compact));
     if s.inspector_open {
-        main = main.child(inspector::inspector(s));
+        main = main.child(inspector::inspector(s, split::max_height(cx), compact));
     }
     main = main.child(status_bar(s));
 
@@ -155,7 +164,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus("search", false);
             true
         }
-        Key::Command('i') => run(s, ui(Ui::Inspector { open: None })),
+        Key::Command('i') => run(s, ui(Ui::Inspector { open: None, height: None })),
         Key::Command('s') if ev.mods.alt => run(s, ui(Ui::Sidebar { open: None })),
         Key::Command(',') => run(s, ui(Ui::Dialog { name: "limits".into() })),
         Key::Command('a') if !typing => run(s, ui(Ui::Select { targets: s.rows.iter().map(|&i| s.snap.torrents[i].id.to_string()).collect() })),
@@ -166,9 +175,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Enter if !matches!(s.dialog, Dialog::None) => run(s, ui(Ui::Confirm)),
         _ if typing => false,
         Key::Text(sp) if sp == " " && !s.selected.is_empty() => {
-            let running = s.inspected().is_some_and(|t| matches!(t.state, TorrentState::Downloading | TorrentState::Seeding | TorrentState::Checking | TorrentState::Queued));
+            let running = s.inspected().is_some_and(|t| t.state.running());
             run(s, if running { Command::Pause { targets: selected() } } else { Command::Resume { targets: selected() } })
         }
+        Key::Command('r') if let Some(t) = s.inspected() => run(s, Command::Reveal { target: t.id.to_string(), file: None }),
         Key::Backspace | Key::Delete if !s.selected.is_empty() => run(s, ui(Ui::Dialog { name: "remove".into() })),
         Key::Up | Key::Down if !s.rows.is_empty() => {
             let order: Vec<u64> = s.rows.iter().map(|&i| s.snap.torrents[i].id).collect();

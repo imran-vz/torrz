@@ -11,6 +11,7 @@ license = "MIT"
 torrz-core = { path = "crates/torrz-core" }
 # Rune is pre-release: pin one rev of its dev branch, here and in every [patch.crates-io] entry.
 rune = { git = "https://github.com/anomalyco/rune", rev = "c7896b0f80054c22f44e42c0cdb0d3f1681ac924" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c7896b0f80054c22f44e42c0cdb0d3f1681ac924", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

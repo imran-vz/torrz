@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 torrz-core.workspace = true
 rune = { workspace = true, features = ["tooling", "native-file-dialog"] }
+rune-kit.workspace = true
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true

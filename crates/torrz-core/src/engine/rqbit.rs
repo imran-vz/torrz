@@ -8,14 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Context;
-use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, AddTorrentOptions, Api, ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState};
+use librqbit::api::{TorrentDetailsResponseFile, TorrentIdOrHash};
+use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState};
 
-use super::Engine;
+use super::{Engine, announces::Announces};
 use crate::model::{Detail, FileEntry, Peer, SessionStats, Snapshot, Torrent, TorrentState, bucket_pieces};
 
 pub struct RqbitEngine {
     rt: tokio::runtime::Runtime,
+    announces: Announces,
+    dispatch: tracing::Dispatch,
     api: Api,
     download_dir: PathBuf,
     /// Where librqbit keeps each torrent's `.torrent` and resume bitfield.
@@ -57,20 +59,25 @@ pub struct RqbitOptions {
     /// Where the session keeps its torrent list and resume data.
     pub state_dir: PathBuf,
     pub listen_port: u16,
-    /// Join the DHT. Off only for tests, which would clash with a running Torrz over its port.
+    /// Off in isolated tests, which also disable peer listeners, UPnP and local discovery.
     pub dht: bool,
 }
 
 impl RqbitEngine {
     pub fn start(o: RqbitOptions) -> anyhow::Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("torrz-engine").build()?;
+        raise_open_file_limit();
+        let announces = Announces::default();
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        let dispatch = announces.configure(&mut builder);
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        let rt = builder.enable_all().thread_name("torrz-engine").build()?;
         std::fs::create_dir_all(&o.download_dir).with_context(|| format!("cannot create {}", o.download_dir.display()))?;
         std::fs::create_dir_all(&o.state_dir)?;
         let session_dir = o.state_dir.join("session");
         let opts = SessionOptions {
             fastresume: true,
             persistence: Some(SessionPersistenceConfig::Json { folder: Some(session_dir.clone()) }),
-            listen: Some(ListenerOptions {
+            listen: o.dht.then_some(ListenerOptions {
                 mode: ListenerMode::TcpAndUtp,
                 listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, o.listen_port).into(),
                 enable_upnp_port_forwarding: true,
@@ -82,7 +89,7 @@ impl RqbitEngine {
             ..Default::default()
         };
         let session: Arc<Session> = rt.block_on(Session::new_with_opts(o.download_dir.clone(), opts)).context("cannot start the torrent session")?;
-        Ok(Self { rt, api: Api::new(session, None), download_dir: o.download_dir, session_dir, peer_samples: Mutex::default() })
+        Ok(Self { rt, announces, dispatch, api: Api::new(session, None), download_dir: o.download_dir, session_dir, peer_samples: Mutex::default() })
     }
 
     fn id(id: u64) -> TorrentIdOrHash {
@@ -117,8 +124,19 @@ impl Engine for RqbitEngine {
                 TorrentStatsState::Live if finished => TorrentState::Seeding,
                 TorrentStatsState::Live => TorrentState::Downloading,
             };
-            let left = stats.total_bytes.saturating_sub(stats.progress_bytes);
             let handle = session.get(Self::id(id as u64));
+            let (size, done) = handle
+                .as_ref()
+                .and_then(|h| {
+                    let only = h.only_files();
+                    h.with_metadata(|m| {
+                        let files: Vec<_> = m.file_infos.iter().map(|f| (f.len, f.attrs.padding)).collect();
+                        real_bytes(&files, only.as_deref(), &stats.file_progress, (stats.total_bytes, stats.progress_bytes))
+                    })
+                    .ok()
+                })
+                .unwrap_or((stats.total_bytes, stats.progress_bytes));
+            let left = size.saturating_sub(done);
             let trackers = handle
                 .as_ref()
                 .map(|h| {
@@ -135,8 +153,8 @@ impl Engine for RqbitEngine {
                 hash: t.info_hash,
                 state,
                 error: stats.error,
-                size: stats.total_bytes,
-                done: stats.progress_bytes,
+                size,
+                done,
                 uploaded: stats.uploaded_bytes,
                 down: if state == TorrentState::Downloading { down } else { 0 },
                 up,
@@ -170,13 +188,7 @@ impl Engine for RqbitEngine {
         let detail = detail.and_then(|id| {
             let d = self.api.api_torrent_details(Self::id(id)).ok()?;
             let progress = self.api.api_stats_v1(Self::id(id)).map(|s| s.file_progress).unwrap_or_default();
-            let files = d
-                .files
-                .unwrap_or_default()
-                .into_iter()
-                .enumerate()
-                .map(|(index, f)| FileEntry { index, path: f.components.join("/"), size: f.length, done: progress.get(index).copied().unwrap_or(0), included: f.included })
-                .collect();
+            let files = visible_files(d.files.unwrap_or_default(), &progress);
             let mut peers: Vec<Peer> = self
                 .api
                 .api_peer_stats(Self::id(id), Default::default())
@@ -211,7 +223,10 @@ impl Engine for RqbitEngine {
                 }
                 Err(_) => (Vec::new(), 0),
             };
-            Some(Detail { id, files, peers, piece_map, pieces_have })
+            let torrent = torrents.iter().find(|t| t.id == id)?;
+            let handle = session.get(Self::id(id))?;
+            let trackers = self.announces.entries(torrent, handle.shared().trackers.iter());
+            Some(Detail { id, files, peers, trackers, piece_map, pieces_have })
         });
         Snapshot { torrents, session: stats, detail }
     }
@@ -219,7 +234,9 @@ impl Engine for RqbitEngine {
     fn add(&self, source: &str, paused: bool, dir: Option<&str>, trackers: &[String]) -> anyhow::Result<u64> {
         let source = source.trim();
         anyhow::ensure!(!source.is_empty(), "nothing to add: give a magnet link, a URL or a .torrent file");
-        let mut opts = AddTorrentOptions { paused, overwrite: true, output_folder: dir.map(str::to_owned), ..Default::default() };
+        // Magnet resolution can start the tracker monitors on this calling thread.
+        let _guard = tracing::dispatcher::set_default(&self.dispatch);
+        let mut trackers_opt = None;
         let add = match AddTorrent::from_cli_argument(source)? {
             // librqbit reads a magnet's trackers from the link alone. A private torrent rarely
             // comes as a magnet; one whose tracker carries a passkey is left as it is.
@@ -229,7 +246,7 @@ impl Engine for RqbitEngine {
             AddTorrent::TorrentFileBytes(bytes) => {
                 let private = librqbit::torrent_from_bytes(&bytes).map(|t| t.info.data.private).unwrap_or(true);
                 if !private && !trackers.is_empty() {
-                    opts.trackers = Some(trackers.to_vec());
+                    trackers_opt = Some(trackers.to_vec());
                 }
                 AddTorrent::TorrentFileBytes(bytes)
             }
@@ -237,8 +254,29 @@ impl Engine for RqbitEngine {
             // here: it keeps its own trackers.
             other => other,
         };
-        let r = self.rt.block_on(self.api.api_add_torrent(add, Some(opts))).map_err(err)?;
-        r.id.map(|i| i as u64).context("the torrent was listed but not added")
+        let opts = || AddTorrentOptions { paused, overwrite: true, trackers: trackers_opt.clone(), ..Default::default() };
+        let added = |add, o| -> anyhow::Result<u64> {
+            let r = self.rt.block_on(self.api.api_add_torrent(add, Some(o))).map_err(err)?;
+            r.id.map(|i| i as u64).context("the torrent was listed but not added")
+        };
+        let Some(dir) = dir else { return added(add, opts()) };
+
+        // librqbit puts a torrent of several files in a folder of its own only in the session's
+        // folder; a chosen folder gets the files loose. To match, the torrent is listed first (a
+        // magnet's metadata is fetched now, as adding it would anyway), then added from its bytes,
+        // which carry the magnet's trackers, into <dir>/<name>.
+        let listed = self.rt.block_on(self.api.session().add_torrent(add, Some(AddTorrentOptions { list_only: true, ..opts() })))?;
+        let l = match listed {
+            AddTorrentResponse::ListOnly(l) => l,
+            AddTorrentResponse::AlreadyManaged(id, _) | AddTorrentResponse::Added(id, _) => return Ok(id as u64),
+        };
+        let folder = match l.info.iter_file_details().nth(1) {
+            Some(_) => std::path::Path::new(dir).join(own_folder(l.info.name().as_deref(), &l.info_hash.as_string())),
+            None => dir.into(),
+        };
+        // A magnet's extra trackers are in its bytes by now; a file's come again through `opts`.
+        let o = AddTorrentOptions { output_folder: Some(folder.display().to_string()), initial_peers: Some(l.seen_peers), only_files: l.only_files, ..opts() };
+        added(AddTorrent::TorrentFileBytes(l.torrent_bytes), o)
     }
 
     fn add_trackers(&self, id: u64, extra: &[String]) -> anyhow::Result<(u64, usize)> {
@@ -265,11 +303,13 @@ impl Engine for RqbitEngine {
             ..Default::default()
         };
         let (with, without) = (opts(Some(have.iter().chain(&new).cloned().collect())), opts(Some(std::mem::take(&mut have))));
-        let bitv = self.session_dir.join(format!("{:?}.bitv", h.info_hash()));
+        let hash = format!("{:?}", h.info_hash());
+        let bitv = self.session_dir.join(format!("{hash}.bitv"));
         let kept = bitv.with_extension("bitv.keep");
         let saved = std::fs::copy(&bitv, &kept).is_ok();
         drop(h);
         self.rt.block_on(self.api.api_torrent_action_forget(Self::id(id))).map_err(err)?;
+        self.announces.clear(&hash);
         if saved {
             let _ = std::fs::rename(&kept, &bitv);
         }
@@ -286,7 +326,11 @@ impl Engine for RqbitEngine {
     }
 
     fn pause(&self, id: u64) -> anyhow::Result<()> {
-        self.rt.block_on(self.api.api_torrent_action_pause(Self::id(id))).map(|_| ()).map_err(err)
+        self.rt.block_on(self.api.api_torrent_action_pause(Self::id(id))).map_err(err)?;
+        if let Some(t) = self.api.session().get(Self::id(id)) {
+            self.announces.clear(&format!("{:?}", t.info_hash()));
+        }
+        Ok(())
     }
 
     fn resume(&self, id: u64) -> anyhow::Result<()> {
@@ -294,10 +338,15 @@ impl Engine for RqbitEngine {
     }
 
     fn remove(&self, id: u64, delete_files: bool) -> anyhow::Result<()> {
+        let hash = self.api.session().get(Self::id(id)).map(|t| format!("{:?}", t.info_hash()));
         let f = async {
             if delete_files { self.api.api_torrent_action_delete(Self::id(id)).await } else { self.api.api_torrent_action_forget(Self::id(id)).await }
         };
-        self.rt.block_on(f).map(|_| ()).map_err(err)
+        self.rt.block_on(f).map_err(err)?;
+        if let Some(hash) = hash {
+            self.announces.clear(&hash);
+        }
+        Ok(())
     }
 
     fn set_files(&self, id: u64, only: &[usize]) -> anyhow::Result<()> {
@@ -313,6 +362,91 @@ impl Engine for RqbitEngine {
     }
 }
 
+/// An app opened from Finder may hold 256 files open, and librqbit keeps every file of every
+/// torrent open besides a socket for each peer: a few large torrents use them all, and the next
+/// one fails partway through making its files. The limit is raised as far as the system allows.
+/// Returns the limit now in force.
+#[cfg(unix)]
+fn raise_open_file_limit() -> libc::rlim_t {
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed to them.
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) != 0 {
+            return 0;
+        }
+        // macOS refuses a soft limit above kern.maxfilesperproc, and so above "unlimited";
+        // OPEN_MAX is the value it has always taken.
+        #[cfg(target_os = "macos")]
+        let tries = [l.rlim_max.min(max_files_per_proc().unwrap_or(10240)), l.rlim_max.min(10240)];
+        #[cfg(not(target_os = "macos"))]
+        let tries = [l.rlim_max];
+        for want in tries {
+            if want > l.rlim_cur && libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: want, rlim_max: l.rlim_max }) == 0 {
+                return want;
+            }
+        }
+        l.rlim_cur
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() -> u64 {
+    0
+}
+
+#[cfg(target_os = "macos")]
+fn max_files_per_proc() -> Option<libc::rlim_t> {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated and `v` is as big as `len` says.
+    let r = unsafe { libc::sysctlbyname(c"kern.maxfilesperproc".as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null_mut(), 0) };
+    (r == 0 && v > 0).then_some(v as libc::rlim_t)
+}
+
+/// The folder a torrent of several files gets inside a chosen one: its own name, as librqbit
+/// names it in the session's folder, or its info hash when the name would climb out.
+fn own_folder(name: Option<&str>, hash: &str) -> String {
+    match name {
+        Some(n) if !n.is_empty() && !n.contains(['/', '\\']) && n != "." && n != ".." => n.to_owned(),
+        _ => hash.to_owned(),
+    }
+}
+
+/// A torrent's real files. BEP 47 padding files (`.pad/<len>`, attribute `p`) only align the
+/// next file to a piece and are never written, so they are left out. Each file keeps its
+/// metainfo index, which librqbit's file selection and progress go by.
+fn visible_files(files: Vec<TorrentDetailsResponseFile>, progress: &[u64]) -> Vec<FileEntry> {
+    files
+        .into_iter()
+        .enumerate()
+        .filter(|(_, f)| !f.attributes.padding)
+        .map(|(index, f)| FileEntry { index, path: f.components.join("/"), size: f.length, done: progress.get(index).copied().unwrap_or(0), included: f.included })
+        .collect()
+}
+
+/// A torrent's size and verified bytes, over the real files it downloads. librqbit counts whole
+/// pieces, so the padding that shares a piece with the end of a file would count too. `files`
+/// is each file's length and whether it is padding, `progress` each file's verified bytes, and
+/// `fallback` librqbit's own total and progress, scaled down while there is no per-file
+/// progress (checking).
+fn real_bytes(files: &[(u64, bool)], only: Option<&[usize]>, progress: &[u64], fallback: (u64, u64)) -> (u64, u64) {
+    let mut wanted = vec![only.is_none(); files.len()];
+    for &i in only.unwrap_or_default() {
+        if let Some(w) = wanted.get_mut(i) {
+            *w = true;
+        }
+    }
+    let selected = || files.iter().enumerate().filter(|&(i, &(_, padding))| wanted[i] && !padding);
+    let size = selected().map(|(_, (len, _))| len).sum();
+    let done = if progress.len() == files.len() {
+        selected().map(|(i, (len, _))| progress[i].min(*len)).sum()
+    } else {
+        let (total, checked) = fallback;
+        (checked as u128 * size as u128).checked_div(total as u128).map_or(0, |d| (d as u64).min(size))
+    };
+    (size, done)
+}
+
 /// The `tr` parameters of a magnet link.
 fn magnet_tracker_urls(magnet: &str) -> Vec<String> {
     let query = magnet.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -326,6 +460,33 @@ mod tests {
 
     fn peer(addr: &str, downloaded: u64, uploaded: u64) -> Peer {
         Peer { addr: addr.into(), client: String::new(), state: "live".into(), downloaded, uploaded, kind: "tcp".into(), down: 0, up: 0, pieces: 0, piece_ms: 0 }
+    }
+
+    #[test]
+    fn padding_files_are_hidden_and_real_files_keep_their_index() {
+        let file = |path: &[&str], padding: bool| TorrentDetailsResponseFile {
+            name: path.join("/"),
+            components: path.iter().map(|c| c.to_string()).collect(),
+            length: 10,
+            included: true,
+            attributes: librqbit::FileDetailsAttrs { padding, ..Default::default() },
+        };
+        let files = vec![file(&["S1", "E1.mkv"], false), file(&[".pad", "6"], true), file(&["S1", "E2.mkv"], false), file(&[".pad", "3"], true)];
+        let v = visible_files(files, &[1, 6, 3, 3]);
+        assert_eq!(v.iter().map(|f| (f.index, f.path.as_str(), f.done)).collect::<Vec<_>>(), [(0, "S1/E1.mkv", 1), (2, "S1/E2.mkv", 3)]);
+    }
+
+    #[test]
+    fn size_and_progress_leave_out_padding() {
+        // Two 1000-byte files, each followed by 24 bytes of padding up to the piece.
+        let files = [(1000, false), (24, true), (1000, false), (24, true)];
+        // librqbit's piece-based figures count the padding: 2048 total.
+        assert_eq!(real_bytes(&files, None, &[1000, 24, 400, 0], (2048, 1024)), (2000, 1400));
+        assert_eq!(real_bytes(&files, Some(&[2]), &[1000, 24, 400, 0], (1024, 0)), (1000, 400));
+        assert_eq!(real_bytes(&files, Some(&[]), &[0; 4], (0, 0)), (0, 0));
+        // While checking there is no per-file progress: scale librqbit's own.
+        assert_eq!(real_bytes(&files, None, &[], (2048, 1024)), (2000, 1000));
+        assert_eq!(real_bytes(&files, None, &[], (0, 0)), (2000, 0));
     }
 
     #[test]
@@ -363,7 +524,103 @@ mod tests {
         }
     }
 
-    /// A real librqbit session on a torrent made here (it binds ports and joins the DHT):
+    #[test]
+    fn loopback_trackers_report_real_announces_without_exposing_passkeys() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, UdpSocket};
+        use crate::TrackerStatus::*;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("dl");
+        let e = RqbitEngine::start(RqbitOptions { download_dir: data.clone(), state_dir: root.path().join("state"), listen_port: 0, dht: false }).unwrap();
+        let file = data.join("payload.bin");
+        std::fs::write(&file, vec![1u8; 16384]).unwrap();
+        let tf = root.path().join("payload.torrent");
+        let (http, udp) = e.rt.block_on(async {
+            let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = http.local_addr().unwrap();
+            let trackers = vec![format!("http://{addr}/ok?passkey=secret"), format!("http://{addr}/failed"), format!("udp://{}/announce", udp.local_addr().unwrap())];
+            let spawner = librqbit::spawn_utils::BlockingSpawner::new(1);
+            let made = librqbit::create_torrent(&file, librqbit::CreateTorrentOptions { trackers, ..Default::default() }, &spawner).await.unwrap();
+            std::fs::write(&tf, made.as_bytes().unwrap()).unwrap();
+            (http, udp)
+        });
+        let id = e.add(tf.to_str().unwrap(), false, Some(data.to_str().unwrap()), &[]).unwrap();
+        let detail = || e.snapshot(Some(id)).detail.unwrap();
+        assert_eq!(detail().trackers.len(), 3);
+        assert!(detail().trackers.iter().all(|t| t.status == Waiting));
+        e.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                for _ in 0..2 {
+                    let (mut stream, _) = http.accept().await.unwrap();
+                    let mut lines = BufReader::new(&mut stream).lines();
+                    let request = lines.next_line().await.unwrap().unwrap();
+                    assert!(request.starts_with("GET /") && request.contains("info_hash="));
+                    while lines.next_line().await.unwrap().is_some_and(|line| !line.is_empty()) {}
+                    let body = if request.starts_with("GET /ok") { "d8:intervali600e5:peers0:e" } else { "d14:failure reason6:deniede" };
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                // BEP 15 connect and announce. Echo action and transaction ID, return zero peers.
+                for len in [16, 20] {
+                    let mut request = [0; 128];
+                    let (_, addr) = udp.recv_from(&mut request).await.unwrap();
+                    let mut response = vec![0; len];
+                    response[..8].copy_from_slice(&request[8..16]);
+                    response[8..12].copy_from_slice(&600u32.to_be_bytes());
+                    udp.send_to(&response, addr).await.unwrap();
+                }
+                while detail().trackers.iter().any(|t| t.status == Waiting) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.expect("librqbit did not report all loopback announce results");
+        });
+        let d = detail();
+        assert_eq!(d.tracker_summary(), "3 trackers · 2 active · 1 inactive · 0 waiting");
+        assert!(d.trackers.iter().any(|t| t.protocol == "udp" && t.status == Active));
+        assert!(!serde_json::to_string(&d).unwrap().contains("secret"));
+        e.pause(id).unwrap();
+        assert!(detail().trackers.iter().all(|t| t.status == Inactive));
+        e.resume(id).unwrap();
+        assert!(detail().trackers.iter().all(|t| t.status == Waiting));
+    }
+
+    #[test]
+    fn a_chosen_folder_gets_a_folder_per_torrent_of_several_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("src").join("Some Album");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("one.flac"), vec![1u8; 300 << 10]).unwrap();
+        std::fs::write(src.join("two.flac"), vec![2u8; 300 << 10]).unwrap();
+        let single = root.join("src").join("film.mkv");
+        std::fs::write(&single, vec![3u8; 300 << 10]).unwrap();
+        let e = RqbitEngine::start(RqbitOptions { download_dir: root.join("dl"), state_dir: root.join("state"), listen_port: 0, dht: false }).unwrap();
+        let make = |path: &std::path::Path, out: &str| {
+            let t = e
+                .rt
+                .block_on(async {
+                    let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
+                    librqbit::create_torrent(path, librqbit::CreateTorrentOptions { name: None, trackers: vec![], piece_length: Some(256 << 10) }, &spawner).await
+                })
+                .unwrap();
+            let f = root.join(out);
+            std::fs::write(&f, t.as_bytes().unwrap()).unwrap();
+            f
+        };
+        let (album, film) = (make(&src, "album.torrent"), make(&single, "film.torrent"));
+        let chosen = root.join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let save_path = |id: u64| e.snapshot(None).torrents.into_iter().find(|t| t.id == id).unwrap().save_path;
+
+        let a = e.add(album.to_str().unwrap(), true, Some(chosen.to_str().unwrap()), &[]).unwrap();
+        assert_eq!(save_path(a), chosen.join("Some Album").display().to_string());
+        let f = e.add(film.to_str().unwrap(), true, Some(chosen.to_str().unwrap()), &[]).unwrap();
+        assert_eq!(save_path(f), chosen.display().to_string(), "a single file goes in the folder itself");
+    }
+
+    /// A real librqbit session on a torrent made here (it looks up tracker names):
     /// `cargo test -p torrz-core trackers_are_added -- --ignored`.
     #[test]
     #[ignore]

@@ -1,15 +1,16 @@
 //! The window's state and the one way it changes: [`dispatch`]. Clicks, keys, palette rows and
 //! `torrz` on the command line all arrive here as a [`Command`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rune::{TextEdit, Tx};
 use serde_json::json;
-use torrz_core::backend::{expand_home, local_file};
+use torrz_core::backend::{DEFAULT_INSPECTOR_HEIGHT, MIN_INSPECTOR_HEIGHT, expand_home, local_file};
 use torrz_core::model::speed;
 use torrz_core::{Backend, Command, Response, Snapshot, Torrent, TorrentState, Ui};
 
+use crate::files::{FileRow, FileSort, Folder};
 use crate::theme::Icon;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ impl Origin {
 pub enum Job {
     Run { cmd: Command, selected: Vec<u64>, origin: Origin },
     Refresh,
+    SaveInspectorHeight(u32),
 }
 
 /// Where commands for the engine go.
@@ -257,8 +259,9 @@ impl IconStyle {
 #[allow(clippy::large_enum_variant)]
 pub enum Dialog {
     None,
-    /// `trash` applies only when `source` is a .torrent file.
-    Add { source: TextEdit, paused: bool, trash: bool },
+    /// `trash` applies only when `source` is a .torrent file. An empty `dir` saves to the
+    /// session's download folder.
+    Add { source: TextEdit, dir: TextEdit, paused: bool, trash: bool },
     Remove { ids: Vec<u64>, delete_files: bool },
     Limits { down: TextEdit, up: TextEdit },
     /// An empty `dir` stops watching.
@@ -327,8 +330,14 @@ pub struct State {
     /// Where a text field's edit lands if its dialog closed under it.
     pub scratch: TextEdit,
     pub tab: Tab,
+    pub file_sort: FileSort,
+    pub file_rows: Vec<FileRow>,
+    pub folders: HashMap<(u64, String), bool>,
+    pub tracker_filter: Option<torrz_core::TrackerStatus>,
     pub sidebar_open: bool,
     pub inspector_open: bool,
+    pub inspector_height: u32,
+    pub inspector_preview: Option<f32>,
     pub palette: Option<Palette>,
     pub dialog: Dialog,
     pub log: VecDeque<LogLine>,
@@ -342,6 +351,9 @@ pub struct State {
     pub magnet_default: Option<bool>,
     /// The add dialog's last "move to the Trash" choice, which the next one starts with.
     pub trash_added: bool,
+    /// The folder the last add dialog saved to, which the next one starts with; `None` for the
+    /// session's download folder.
+    pub add_dir: Option<String>,
     /// The inspected torrent's piece map one snapshot ago, and a count of the snapshots that
     /// changed it: the Pieces tab flashes what arrived in between.
     pub pieces_before: Vec<u8>,
@@ -351,6 +363,8 @@ pub struct State {
 impl State {
     pub fn new(backend: Arc<Backend>, exec: Exec, shared: Arc<Shared>, demo: bool) -> State {
         let mut s = State {
+            inspector_height: backend.inspector_height(),
+            inspector_preview: None,
             backend,
             exec,
             shared,
@@ -363,6 +377,10 @@ impl State {
             search: TextEdit::new(""),
             scratch: TextEdit::new(""),
             tab: Tab::General,
+            file_sort: FileSort::default(),
+            file_rows: Vec::new(),
+            folders: HashMap::new(),
+            tracker_filter: None,
             sidebar_open: true,
             inspector_open: true,
             palette: None,
@@ -375,6 +393,7 @@ impl State {
             icon: IconStyle::Auto,
             magnet_default: crate::handler::magnet_is_default(),
             trash_added: false,
+            add_dir: None,
             pieces_before: Vec::new(),
             pieces_generation: 0,
         };
@@ -388,6 +407,33 @@ impl State {
     pub fn inspected(&self) -> Option<&Torrent> {
         let id = *self.selected.last()?;
         self.snap.torrents.iter().find(|t| t.id == id)
+    }
+
+    fn resize_inspector(&mut self, height: u32) -> anyhow::Result<()> {
+        match &self.exec {
+            Exec::Inline => self.backend.set_inspector_height(height),
+            Exec::Worker(w) => w.send(Job::SaveInspectorHeight(height))?,
+        }
+        self.inspector_height = height;
+        Ok(())
+    }
+
+    fn refresh_file_rows(&mut self) {
+        self.file_rows.clear();
+        let Some(d) = &self.snap.detail else { return };
+        let tree = Folder::build(&d.files, self.file_sort);
+        let open = |path: &str, default| self.folders.get(&(d.id, path.to_owned())).copied().unwrap_or(default);
+        tree.rows(0, &open, &mut self.file_rows);
+    }
+
+    pub fn open_folders(&self) -> Vec<&str> {
+        if self.snap.detail.as_ref().map(|d| d.id) != self.selected.last().copied() {
+            return Vec::new();
+        }
+        self.file_rows.iter().filter_map(|row| match row {
+            FileRow::Folder(f) if f.open => Some(f.path.as_str()),
+            _ => None,
+        }).collect()
     }
 
     pub fn torrent(&self, id: u64) -> Option<&Torrent> {
@@ -409,13 +455,12 @@ impl State {
                 _ => self.pieces_before = new.piece_map.clone(),
             }
         }
+        let files_changed = self.snap.detail.as_ref().map(|d| (d.id, &d.files)) != snap.detail.as_ref().map(|d| (d.id, &d.files));
         self.snap = snap;
-        let before = self.selected.len();
-        let torrents = &self.snap.torrents;
-        self.selected.retain(|id| torrents.iter().any(|t| t.id == *id));
-        if self.selected.len() != before {
-            self.mirror_selection();
+        if files_changed {
+            self.refresh_file_rows();
         }
+        self.recompute_rows();
         push(&mut self.session_history, (self.snap.session.down, self.snap.session.up));
         match self.inspected().map(|t| (t.id, t.down, t.up)) {
             Some((id, d, u)) => {
@@ -426,7 +471,6 @@ impl State {
             }
             None => self.torrent_history = (0, VecDeque::new()),
         }
-        self.recompute_rows();
     }
 
     pub fn recompute_rows(&mut self) {
@@ -450,6 +494,23 @@ impl State {
             self.rows_version += 1;
         }
         self.rows = rows;
+        // Toolbar actions and Delete must never apply to rows hidden by a filter.
+        let inspected = self.selected.last().copied();
+        let before = self.selected.len();
+        if !self.selected.is_empty() {
+            let visible = self.visible_ids();
+            self.selected.retain(|id| visible.contains(id));
+        }
+        if self.selected.last().copied() != inspected {
+            self.tracker_filter = None;
+        }
+        if self.selected.len() != before {
+            self.mirror_selection();
+        }
+    }
+
+    fn visible_ids(&self) -> HashSet<u64> {
+        self.rows.iter().map(|&i| self.snap.torrents[i].id).collect()
     }
 
     fn mirror_selection(&self) {
@@ -457,6 +518,9 @@ impl State {
     }
 
     fn set_selection(&mut self, ids: Vec<u64>) {
+        if ids.last() != self.selected.last() {
+            self.tracker_filter = None;
+        }
         self.selected = ids;
         self.mirror_selection();
         self.refresh();
@@ -505,6 +569,12 @@ impl State {
                 self.mirror_selection();
             }
         }
+        if let (Command::CopyFilePath { .. }, Some(path)) = (cmd, resp.data.as_str())
+            && resp.ok
+        {
+            tx.copy(path.to_owned());
+            self.say("Copied file path", true, tx);
+        }
         if let (Command::Reveal { .. }, Some(path)) = (cmd, resp.data.get("path").and_then(|p| p.as_str()))
             && resp.ok
             && tx.reveal_path(expand_home(path)).is_err()
@@ -529,11 +599,15 @@ impl State {
             "sort": self.sort.map(|(c, desc)| json!({ "column": c.id(), "desc": desc })),
             "search": self.search.text,
             "tab": self.tab.id(),
+            "tracker_filter": self.tracker_filter,
+            "file_sort": { "column": self.file_sort.column, "desc": self.file_sort.desc },
+            "open_folders": self.open_folders(),
             "sidebar": self.sidebar_open,
             "inspector": self.inspector_open,
+            "inspector_height": self.inspector_height,
             "dialog": match &self.dialog {
                 Dialog::None => json!(null),
-                Dialog::Add { source, paused, trash } => json!({ "name": "add", "source": source.text, "paused": paused, "trash": trash }),
+                Dialog::Add { source, dir, paused, trash } => json!({ "name": "add", "source": source.text, "dir": dir.text, "paused": paused, "trash": trash }),
                 Dialog::Remove { ids, delete_files } => json!({ "name": "remove", "ids": ids, "delete-files": delete_files }),
                 Dialog::Limits { down, up } => json!({ "name": "limits", "down": down.text, "up": up.text }),
                 Dialog::Watch { dir, trash } => json!({ "name": "watch", "dir": dir.text, "trash": trash }),
@@ -590,15 +664,20 @@ pub fn palette_items(s: &State, query: &str) -> Vec<PaletteItem> {
     let sel: Vec<String> = s.selected.iter().map(|i| i.to_string()).collect();
     if let Some(t) = s.inspected() {
         let what = if sel.len() == 1 { format!("“{}”", t.name) } else { format!("{} torrents", sel.len()) };
-        let running = matches!(t.state, TorrentState::Downloading | TorrentState::Seeding | TorrentState::Checking | TorrentState::Queued);
+        let running = t.state.running();
         if running || sel.len() > 1 {
             v.push(item(Icon::Pause, "Selection", format!("Pause {what}"), Command::Pause { targets: sel.clone() }));
         }
         if !running || sel.len() > 1 {
             v.push(item(Icon::Play, "Selection", format!("Resume {what}"), Command::Resume { targets: sel.clone() }));
         }
-        v.push(item(Icon::Folder, "Selection", "Reveal in Finder".into(), Command::Reveal { target: t.id.to_string() }));
-        v.push(item(Icon::Link, "Selection", format!("Add Best Trackers to {what}"), Command::AddTrackers { targets: sel.clone(), urls: Vec::new() }));
+        v.push(item(Icon::Folder, "Selection", crate::view::menu::REVEAL.into(), Command::Reveal { file: None, target: t.id.to_string() }));
+        if s.selected.iter().any(|id| s.torrent(*id).is_some_and(|t| !t.private)) {
+            v.push(item(Icon::Link, "Selection", format!("Add Best Trackers to {what}"), Command::AddTrackers { targets: sel.clone(), urls: Vec::new() }));
+        }
+        for (what, label) in [("name", "Name"), ("hash", "Info Hash"), ("path", "Save Path")] {
+            v.push(item(Icon::Link, "Selection", format!("Copy {label}"), ui(Ui::Copy { what: what.into(), target: t.id.to_string() })));
+        }
         v.push(item(Icon::Link, "Selection", "Copy Magnet Link".into(), ui(Ui::Copy { what: "magnet".into(), target: t.id.to_string() })));
         v.push(item(Icon::Trash, "Selection", format!("Remove {what}…"), ui(Ui::Dialog { name: "remove".into() })));
     }
@@ -627,7 +706,8 @@ pub fn palette_items(s: &State, query: &str) -> Vec<PaletteItem> {
         v.push(item(Icon::Sort, "View", format!("Sort by {}", c.title()), ui(Ui::Sort { column: c.id().into(), desc: None })));
     }
     v.push(item(Icon::Sidebar, "View", format!("{} Sidebar", if s.sidebar_open { "Hide" } else { "Show" }), ui(Ui::Sidebar { open: Some(!s.sidebar_open) })));
-    v.push(item(Icon::Panel, "View", format!("{} Inspector", if s.inspector_open { "Hide" } else { "Show" }), ui(Ui::Inspector { open: Some(!s.inspector_open) })));
+    v.push(item(Icon::Panel, "View", format!("{} Inspector", if s.inspector_open { "Hide" } else { "Show" }), ui(Ui::Inspector { open: Some(!s.inspector_open), height: None })));
+    v.push(item(Icon::Panel, "View", "Reset Inspector Height".into(), ui(Ui::InspectorHeight { height: DEFAULT_INSPECTOR_HEIGHT })));
     for i in IconStyle::ALL {
         let mark = if s.icon == i { " ✓" } else { "" };
         v.push(item(Icon::Panel, "App Icon", format!("App Icon: {}{mark}", i.title()), ui(Ui::Icon { style: i.id().into() })));
@@ -723,7 +803,17 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
         }
         Ui::Select { targets } => {
             let ids = if targets.is_empty() { Vec::new() } else { Backend::resolve(&s.snap.torrents, &targets, &s.selected)? };
+            // A palette or CLI selection may name torrents outside the current view.
+            if s.rows.len() < s.snap.torrents.len() {
+                let visible = s.visible_ids();
+                if ids.iter().any(|id| !visible.contains(id)) {
+                    s.filter = Filter::All;
+                    s.search.replace_text(String::new());
+                    s.recompute_rows();
+                }
+            }
             if let Some(last) = ids.last() {
+                tx.focus("table", false);
                 tx.scroll_into_view(row_key(*last));
             }
             let n = ids.len();
@@ -805,7 +895,8 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
                     tx.focus_when_shown("dialog-source", false);
                     // Another app may have taken magnet links since; the dialog offers them back.
                     s.magnet_default = crate::handler::magnet_is_default();
-                    Dialog::Add { source: TextEdit::new(""), paused: false, trash: s.trash_added }
+                    let dir = s.add_dir.clone().unwrap_or_else(|| s.snap.session.download_dir.clone());
+                    Dialog::Add { source: TextEdit::new(""), dir: TextEdit::new(dir), paused: false, trash: s.trash_added }
                 }
                 "remove" => {
                     anyhow::ensure!(!s.selected.is_empty(), "select a torrent to remove first");
@@ -835,6 +926,7 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
                 (Dialog::Add { source, .. }, "source") => source.replace_text(value.clone()),
                 (Dialog::Add { paused, .. }, "paused") => *paused = truthy()?,
                 (Dialog::Add { trash, .. }, "trash") => *trash = truthy()?,
+                (Dialog::Add { dir, .. }, "dir") => dir.replace_text(value.clone()),
                 (Dialog::Watch { dir, .. }, "dir") => dir.replace_text(value.clone()),
                 (Dialog::Watch { trash, .. }, "trash") => *trash = truthy()?,
                 (Dialog::Remove { delete_files, .. }, "delete-files") => *delete_files = truthy()?,
@@ -848,14 +940,24 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
         Ui::Confirm => {
             let cmd = match &s.dialog {
                 Dialog::None => anyhow::bail!("no dialog is open"),
-                Dialog::Add { source, paused, trash } => {
+                Dialog::Add { source, dir, paused, trash } => {
                     anyhow::ensure!(!source.text.trim().is_empty(), "paste a magnet link or choose a .torrent file first");
+                    // The session's own folder goes as no folder, so the command reads as a plain add.
+                    let d = dir.text.trim();
+                    let dir = (!d.is_empty() && d != s.snap.session.download_dir).then(|| expand_home(d));
+                    // Refuse here so the dialog stays open on a typo. A folder that isn't there yet is made.
+                    if let Some(p) = &dir {
+                        anyhow::ensure!(p.is_absolute(), "{d} is not a full path: start it with / or ~/");
+                        anyhow::ensure!(!p.exists() || p.is_dir(), "{d} is not a folder");
+                    }
+                    let dir = dir.map(|p| p.display().to_string());
+                    s.add_dir = dir.clone();
                     // The box shows only for a .torrent file; a link has nothing to trash.
                     let file = is_torrent_file(&source.text);
                     if file {
                         s.trash_added = *trash;
                     }
-                    Command::Add { source: source.text.trim().to_owned(), paused: *paused, dir: None, category: None, trash: file && *trash }
+                    Command::Add { source: source.text.trim().to_owned(), paused: *paused, dir, category: None, trash: file && *trash }
                 }
                 Dialog::Remove { ids, delete_files } => Command::Remove { targets: ids.iter().map(|i| i.to_string()).collect(), delete_files: *delete_files },
                 Dialog::Limits { down, up } => {
@@ -893,9 +995,47 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
             s.sidebar_open = toggle(s.sidebar_open, open);
             Response::ok(if s.sidebar_open { "sidebar shown" } else { "sidebar hidden" })
         }
-        Ui::Inspector { open } => {
-            s.inspector_open = toggle(s.inspector_open, open);
+        Ui::Inspector { open, height } => {
+            if let Some(height) = height {
+                s.resize_inspector(height.max(MIN_INSPECTOR_HEIGHT))?;
+            }
+            if open.is_some() || height.is_none() {
+                s.inspector_open = toggle(s.inspector_open, open);
+            }
             Response::ok(if s.inspector_open { "inspector shown" } else { "inspector hidden" })
+        }
+        Ui::Folder { path, open } => {
+            let id = s.inspected().map(|t| t.id).ok_or_else(|| anyhow::anyhow!("select a torrent first"))?;
+            let d = s.snap.detail.as_ref().filter(|d| d.id == id).ok_or_else(|| anyhow::anyhow!("torrent {id} has no file list yet"))?;
+            let tree = Folder::build(&d.files, s.file_sort);
+            let (folder, default) = tree.find(&path).ok_or_else(|| anyhow::anyhow!("torrent {id} has no folder {path:?}"))?;
+            let entry = s.folders.entry((id, folder.path.clone())).or_insert(default);
+            let now = toggle(*entry, open);
+            *entry = now;
+            s.refresh_file_rows();
+            s.tab = Tab::Files;
+            s.inspector_open = true;
+            Response::ok(format!("{path} {}", if now { "unfolded" } else { "folded" }))
+        }
+        Ui::FileSort { column, desc } => {
+            let desc = desc.unwrap_or(s.file_sort.column == column && !s.file_sort.desc);
+            s.file_sort = FileSort { column, desc };
+            s.refresh_file_rows();
+            s.tab = Tab::Files;
+            s.inspector_open = true;
+            Response::ok(format!("files sorted by {} {}", column.id(), if desc { "descending" } else { "ascending" }))
+        }
+        Ui::TrackerFilter { status } => {
+            anyhow::ensure!(s.inspected().is_some(), "select a torrent first");
+            s.tracker_filter = status;
+            s.inspector_open = true;
+            s.tab = Tab::Trackers;
+            Response::ok(format!("showing {} trackers", status.map_or("all", |v| v.id())))
+        }
+        Ui::InspectorHeight { height } => {
+            anyhow::ensure!(height >= MIN_INSPECTOR_HEIGHT, "the inspector needs at least {MIN_INSPECTOR_HEIGHT} points");
+            s.resize_inspector(height)?;
+            Response::ok(format!("inspector height set to {height} points"))
         }
         Ui::Window { action } => {
             match action.to_ascii_lowercase().as_str() {
@@ -913,14 +1053,22 @@ fn apply_ui(s: &mut State, u: Ui, origin: Origin, tx: &mut Tx) -> anyhow::Result
             s.backend.set_app_icon(s.icon.id());
             Response::ok(format!("app icon: {}", s.icon.id()))
         }
+        Ui::CopyTracker { target, host } => {
+            let id = Backend::resolve_one(&s.snap.torrents, &target, &s.selected)?;
+            anyhow::ensure!(s.torrent(id).is_some_and(|t| t.trackers.contains(&host)), "tracker is no longer listed");
+            tx.copy(host.clone());
+            s.say("Copied tracker host", true, tx);
+            Response::data("copied tracker host", host)
+        }
         Ui::Copy { what, target } => {
-            let id = Backend::resolve(&s.snap.torrents, std::slice::from_ref(&target), &s.selected)?[0];
+            let id = Backend::resolve_one(&s.snap.torrents, &target, &s.selected)?;
             let t = s.torrent(id).ok_or_else(|| anyhow::anyhow!("no torrent {id}"))?;
             let (label, text) = match what.to_ascii_lowercase().as_str() {
                 "name" => ("name", t.name.clone()),
                 "hash" => ("info hash", t.hash.clone()),
+                "path" => ("save path", expand_home(&t.save_path).display().to_string()),
                 "magnet" => ("magnet link", t.magnet()),
-                _ => anyhow::bail!("copy name, hash or magnet, not {what:?}"),
+                _ => anyhow::bail!("copy name, hash, path or magnet, not {what:?}"),
             };
             tx.copy(text.clone());
             s.say(&format!("Copied the {label}"), true, tx);
@@ -952,17 +1100,17 @@ pub fn row_key(id: u64) -> String {
 }
 
 /// What a click on a row selects, as a command: plain replaces, ⌘ toggles, ⇧ extends from the
-/// last one selected.
+/// first row in the range. The last row is the moving end.
 pub fn click_selection(s: &State, id: u64, cmd: bool, shift: bool) -> Command {
     let ids: Vec<u64> = if shift && !s.selected.is_empty() {
         let order: Vec<u64> = s.rows.iter().map(|&i| s.snap.torrents[i].id).collect();
-        let anchor = *s.selected.last().unwrap_or(&id);
+        let anchor = *s.selected.first().unwrap_or(&id);
         match (order.iter().position(|x| *x == anchor), order.iter().position(|x| *x == id)) {
             (Some(a), Some(b)) => {
                 let mut v: Vec<u64> = order[a.min(b)..=a.max(b)].to_vec();
-                // Keep the clicked row last: it is the one the inspector shows.
-                v.retain(|x| *x != id);
-                v.push(id);
+                if b < a {
+                    v.reverse();
+                }
                 v
             }
             _ => vec![id],

@@ -60,7 +60,7 @@ the command it came from.
 | `torrz-engine` (tokio pool) | librqbit's own runtime | Its own business |
 
 The UI thread never calls the engine. It holds a `Snapshot` (every torrent, the session's
-totals, and the inspected torrent's files, peers and piece map) and redraws when a new one
+totals, and the inspected torrent's files, peers, trackers and piece map) and redraws when a new one
 arrives. The other threads learn what is selected from a small shared mirror
 (`state::Shared`) instead of asking the UI thread.
 
@@ -78,6 +78,19 @@ arrives. The other threads learn what is selected from a small shared mirror
 **`Backend`** sits on top of whichever engine is running and adds what librqbit does not
 have: categories (kept by info hash), speed limits with an alternate pair, and the icon
 choice. It owns `config.json` and runs every command that is not about the window.
+
+### Tracker results
+
+librqbit combines peers from all sources. To track individual announces, the engine
+observes the existing HTTP and UDP monitors through a tracing subscriber scoped to the
+engine. It makes no extra requests. The observer matches a torrent and endpoint by
+hash, reads event fields without recording error messages, and drops the result when
+the monitor closes. A successful UDP reply on either address family counts.
+
+The event fields are specific to the pinned version of `librqbit-tracker-comms`.
+When updating it, check `engine/announces.rs` against the upstream monitor code
+and run `cargo test --release -p torrz-core loopback_trackers`. This test uses local
+HTTP and UDP trackers and a temporary torrent. It disables DHT and peer listeners.
 
 ## The socket protocol
 
@@ -123,7 +136,10 @@ from state to elements, and handlers that change state between frames.
 | `view/mod.rs` | The root, the status bar, global keys, and `act` |
 | `view/sidebar.rs` | Library filters, categories, trackers, the alternate-limits switch |
 | `view/table.rs` | The toolbar and the torrent table (virtualised rows) |
+| `files.rs` | Builds the Files tree, sorts siblings and totals folder size and progress |
 | `view/inspector.rs` | The six inspector tabs, including the speed graph and piece map |
+| `view/menu.rs` | Native background, torrent, file and tracker menus |
+| `view/split.rs` | Inspector divider and shared scrollbars |
 | `view/overlays.rs` | The command palette, the dialogs, the toast |
 | `theme.rs` | Colours, type and icons |
 | `icon.rs` | The Dock icon, light or dark |
@@ -141,9 +157,10 @@ palette, each inspector tab, the sidebar hidden), finds every element with an in
 role, and requires its key to be a line the CLI parser accepts. A control built without
 `act`, or a command the parser does not know, fails it.
 
-The row's right-click menu is a native menu, not elements, so it is held to the same rule
-another way: each item's id is its command line, a pick is parsed with the CLI's parser before
-it runs, and a test opens the menu and parses every id.
+The native context menus use command lines as item ids. Each pick goes through the CLI
+parser. Headless tests open the menus and parse their items. Dragging the divider
+previews a height in memory. Releasing it dispatches one `ui inspector-height` command
+and queues a settings write on the engine thread.
 
 Another test performs the same steps once by clicking and once by commands, and requires
 `torrz ui state` to come out identical.
