@@ -125,7 +125,7 @@ resumes it. `data` is `{"id": N, "trashed": true|false}`. If the torrent is adde
 file can't be moved to the Trash, the command still succeeds and the message says why.
 
 A magnet link is only a hash until a peer sends the torrent's details. If none does within
-90 seconds (the torrent is dead, or its trackers can't be reached), the add fails with a
+30 seconds (the torrent is dead, or its trackers can't be reached), the add fails with a
 message that says so, and nothing is added. The window shows "Looking for …" while it waits.
 
 The app reads the path, so give it absolute (or starting with `~/`).

@@ -55,7 +55,7 @@ the command it came from.
 |---|---|---|
 | UI (main) | Runs Rune's event loop, `dispatch`, and the views | Never |
 | `torrz-engine-jobs` | Runs engine commands that came from the window; takes a snapshot every second | Yes |
-| `torrz-add` (one per add from the window) | Runs that add, which may spend up to 90 seconds finding a magnet's torrent, so the snapshots keep coming | Yes |
+| `torrz-add` (one per add from the window) | Runs that add, which may spend up to 30 seconds finding a magnet's torrent, so the snapshots keep coming | Yes |
 | `torrz-watch` | Every two seconds, asks `Backend::take_watched` for `.torrent` files new to the watched folder and runs `add` for each (logged as from `watch`) | Yes |
 | `torrz-ipc` and one per connection | Accept socket connections; run engine commands from the CLI directly, and pass window commands to the UI thread | Yes |
 | `torrz-engine` (tokio pool) | librqbit's own runtime | Its own business |

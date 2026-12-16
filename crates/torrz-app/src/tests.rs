@@ -679,7 +679,7 @@ fn an_add_still_looking_says_so_and_a_failed_one_says_why() {
 
     // The engine thread's answer: the add gave up.
     let cmd = Command::Add { source: magnet.into(), paused: false, dir: None, category: None, trash: false };
-    let resp = torrz_core::Response::err("couldn't add Gone: no peer sent its details in 90s; it may be dead, or its trackers unreachable");
+    let resp = torrz_core::Response::err("couldn't add Gone: no peer sent its details in 30s; it may be dead, or its trackers unreachable");
     rt.update(move |s, tx| s.finish(&cmd, &resp, Origin::Ui, tx));
     settle(&mut rt);
     assert!(rt.state.adding.is_empty());

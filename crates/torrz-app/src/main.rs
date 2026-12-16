@@ -46,7 +46,7 @@ pub fn spec() -> AppSpec<State> {
             ("adding", |s| s.adding = vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big%20Buck%20Bunny".into()]),
             ("add-failed", |s| {
                 s.toast = Some(state::Toast {
-                    text: "couldn't add Big Buck Bunny: no peer sent its details in 90s; it may be dead, or its trackers unreachable".into(),
+                    text: "couldn't add Big Buck Bunny: no peer sent its details in 30s; it may be dead, or its trackers unreachable".into(),
                     ok: false,
                     until: f64::MAX,
                 })

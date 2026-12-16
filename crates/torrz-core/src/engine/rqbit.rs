@@ -465,8 +465,8 @@ fn real_bytes(files: &[(u64, bool)], only: Option<&[usize]>, progress: &[u64], f
 
 /// The `tr` parameters of a magnet link.
 /// How long a magnet (or a link to a .torrent) may take to turn into a torrent before the add
-/// gives up. A live swarm answers in seconds; this is generous for a slow one.
-const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// gives up. A live swarm answers in seconds.
+const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn not_found(source: &str, limit: std::time::Duration) -> anyhow::Error {
     let what = match source.starts_with("magnet:") {
