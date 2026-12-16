@@ -346,6 +346,9 @@ pub struct State {
     pub dialog: Dialog,
     pub log: VecDeque<LogLine>,
     pub toast: Option<Toast>,
+    /// What `add` was given, for each add still finding its torrent (a magnet can take a
+    /// while). Shown where the toast goes while no toast is up.
+    pub adding: Vec<String>,
     /// (down, up) samples, newest last: the session's, and the inspected torrent's.
     pub session_history: VecDeque<(u64, u64)>,
     pub torrent_history: (u64, VecDeque<(u64, u64)>),
@@ -401,6 +404,7 @@ impl State {
             dialog: Dialog::None,
             log: VecDeque::new(),
             toast: None,
+            adding: Vec::new(),
             session_history: VecDeque::new(),
             torrent_history: (0, VecDeque::new()),
             history_generation: 0,
@@ -583,6 +587,11 @@ impl State {
                 self.log.pop_front();
             }
         }
+        if let Command::Add { source, .. } = cmd
+            && let Some(i) = self.adding.iter().position(|a| a == source)
+        {
+            self.adding.remove(i);
+        }
         if !resp.ok {
             self.say(&resp.message, false, tx);
         } else if matches!(cmd, Command::Add { .. } | Command::Remove { .. } | Command::Limit { .. } | Command::AltLimits { .. } | Command::Category { .. } | Command::AddTrackers { .. } | Command::AutoTrackers { .. } | Command::BestTrackers { refresh: true }) {
@@ -620,8 +629,10 @@ impl State {
     }
 
     pub fn say(&mut self, text: &str, ok: bool, tx: &mut Tx) {
-        self.toast = Some(Toast { text: text.to_owned(), ok, until: tx.clock() + 3.5 });
-        tx.wake_after(std::time::Duration::from_millis(3600));
+        // A failure says what went wrong, which takes longer to read than "added #3".
+        let secs = if ok { 3.5 } else { 8.0 };
+        self.toast = Some(Toast { text: text.to_owned(), ok, until: tx.clock() + secs });
+        tx.wake_after(std::time::Duration::from_secs_f64(secs + 0.1));
     }
 
     /// Everything the window shows, for `torrz ui state`.
@@ -654,6 +665,7 @@ impl State {
                 "items": items.iter().flatten().map(|i| json!({ "title": i.title, "command": i.cmd.to_cli() })).collect::<Vec<_>>(),
             })),
             "toast": self.toast.as_ref().map(|t| t.text.clone()),
+            "adding": self.adding,
             "log": self.log.iter().rev().take(20).map(|l| json!({ "time": l.time, "from": l.origin.id(), "command": l.cli, "result": l.result, "ok": l.ok })).collect::<Vec<_>>(),
             "demo": self.demo,
             "icon": self.icon.id(),

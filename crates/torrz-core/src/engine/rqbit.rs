@@ -24,6 +24,8 @@ pub struct RqbitEngine {
     session_dir: PathBuf,
     /// The inspected torrent's peers as last seen, to turn their byte counts into speeds.
     peer_samples: Mutex<HashMap<(u64, String), PeerSample>>,
+    /// How long an add may spend finding a torrent on the network ([`LOOKUP_LIMIT`]).
+    lookup_limit: std::time::Duration,
 }
 
 /// A peer's byte counts when last measured, and the speeds worked out then.
@@ -89,7 +91,17 @@ impl RqbitEngine {
             ..Default::default()
         };
         let session: Arc<Session> = rt.block_on(Session::new_with_opts(o.download_dir.clone(), opts)).context("cannot start the torrent session")?;
-        Ok(Self { rt, announces, dispatch, api: Api::new(session, None), download_dir: o.download_dir, session_dir, peer_samples: Mutex::default() })
+        Ok(Self { rt, announces, dispatch, api: Api::new(session, None), download_dir: o.download_dir, session_dir, peer_samples: Mutex::default(), lookup_limit: LOOKUP_LIMIT })
+    }
+
+    /// Runs `fut`, giving up after the lookup limit when `lookup` says it is finding a torrent
+    /// on the network. Dropping librqbit's search leaves nothing behind: the torrent isn't in the
+    /// session until its metadata is in.
+    fn limited<T>(&self, lookup: bool, source: &str, fut: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
+        match lookup {
+            true => self.rt.block_on(async { tokio::time::timeout(self.lookup_limit, fut).await }).map_err(|_| not_found(source, self.lookup_limit)),
+            false => Ok(self.rt.block_on(fut)),
+        }
     }
 
     fn id(id: u64) -> TorrentIdOrHash {
@@ -254,9 +266,13 @@ impl Engine for RqbitEngine {
             // here: it keeps its own trackers.
             other => other,
         };
+        // A magnet is only a hash until some peer sends its metadata, and librqbit keeps asking the
+        // DHT for one forever. A dead torrent would hang here without a word, so the search has a
+        // limit. A link's .torrent download gets the same one.
+        let lookup = matches!(add, AddTorrent::Url(_));
         let opts = || AddTorrentOptions { paused, overwrite: true, trackers: trackers_opt.clone(), ..Default::default() };
         let added = |add, o| -> anyhow::Result<u64> {
-            let r = self.rt.block_on(self.api.api_add_torrent(add, Some(o))).map_err(err)?;
+            let r = self.limited(lookup, source, self.api.api_add_torrent(add, Some(o)))?.map_err(err)?;
             r.id.map(|i| i as u64).context("the torrent was listed but not added")
         };
         let Some(dir) = dir else { return added(add, opts()) };
@@ -265,7 +281,7 @@ impl Engine for RqbitEngine {
         // folder; a chosen folder gets the files loose. To match, the torrent is listed first (a
         // magnet's metadata is fetched now, as adding it would anyway), then added from its bytes,
         // which carry the magnet's trackers, into <dir>/<name>.
-        let listed = self.rt.block_on(self.api.session().add_torrent(add, Some(AddTorrentOptions { list_only: true, ..opts() })))?;
+        let listed = self.limited(lookup, source, self.api.session().add_torrent(add, Some(AddTorrentOptions { list_only: true, ..opts() })))??;
         let l = match listed {
             AddTorrentResponse::ListOnly(l) => l,
             AddTorrentResponse::AlreadyManaged(id, _) | AddTorrentResponse::Added(id, _) => return Ok(id as u64),
@@ -448,6 +464,18 @@ fn real_bytes(files: &[(u64, bool)], only: Option<&[usize]>, progress: &[u64], f
 }
 
 /// The `tr` parameters of a magnet link.
+/// How long a magnet (or a link to a .torrent) may take to turn into a torrent before the add
+/// gives up. A live swarm answers in seconds; this is generous for a slow one.
+const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn not_found(source: &str, limit: std::time::Duration) -> anyhow::Error {
+    let what = match source.starts_with("magnet:") {
+        true => "no peer sent its details",
+        false => "the download didn't finish",
+    };
+    anyhow::anyhow!("{what} in {}s; it may be dead, or its trackers unreachable", limit.as_secs())
+}
+
 fn magnet_tracker_urls(magnet: &str) -> Vec<String> {
     let query = magnet.split_once('?').map(|(_, q)| q).unwrap_or("");
     url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == "tr").map(|(_, v)| v.into_owned()).collect()
@@ -584,6 +612,22 @@ mod tests {
         assert!(detail().trackers.iter().all(|t| t.status == Inactive));
         e.resume(id).unwrap();
         assert!(detail().trackers.iter().all(|t| t.status == Waiting));
+    }
+
+    #[test]
+    fn a_magnet_nobody_answers_for_fails_instead_of_waiting_forever() {
+        let root = tempfile::tempdir().unwrap();
+        let mut e = RqbitEngine::start(RqbitOptions { download_dir: root.path().join("dl"), state_dir: root.path().join("state"), listen_port: 0, dht: false }).unwrap();
+        e.lookup_limit = Duration::from_secs(2);
+        // Its only tracker is a closed port, so no peer ever turns up to send the metadata.
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Gone&tr=http%3A%2F%2F127.0.0.1%3A1%2Fannounce";
+        let started = Instant::now();
+        let err = e.add(magnet, false, None, &[]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "gave up in {:?}", started.elapsed());
+        assert!(format!("{err:#}").contains("no peer sent its details in 2s"), "{err:#}");
+        // The chosen-folder path looks it up first, and gives up the same way.
+        assert!(e.add(magnet, false, Some(root.path().join("x").to_str().unwrap()), &[]).is_err());
+        assert!(e.snapshot(None).torrents.is_empty(), "nothing half-added is left behind");
     }
 
     #[test]

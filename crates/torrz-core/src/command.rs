@@ -205,6 +205,28 @@ impl Response {
     }
 }
 
+/// A short name for what `torrz add` was given: a magnet's display name (or the start of its
+/// hash), a file's name, or the link itself.
+pub fn source_name(source: &str) -> String {
+    let source = source.trim();
+    if let Some(query) = source.strip_prefix("magnet:?") {
+        let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if let Some((_, name)) = params.iter().find(|(k, v)| k == "dn" && !v.trim().is_empty()) {
+            return name.trim().to_owned();
+        }
+        if let Some((_, xt)) = params.iter().find(|(k, _)| k == "xt") {
+            let hash = xt.rsplit(':').next().unwrap_or(xt);
+            return format!("magnet {}", hash.chars().take(8).collect::<String>().to_lowercase());
+        }
+        return "this magnet".into();
+    }
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return source.to_owned();
+    }
+    let path = source.strip_prefix("file://").unwrap_or(source);
+    std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source.to_owned())
+}
+
 fn quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=+,@%".contains(c)) {
         s.to_owned()
@@ -382,5 +404,13 @@ mod tests {
         let c = Command::Ui(Ui::Palette { open: Some(true), query: Some("pause".into()) });
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), c);
+    }
+
+    #[test]
+    fn a_source_is_named_by_what_a_person_would_recognise() {
+        assert_eq!(source_name("magnet:?xt=urn:btih:ABCDEF0123456789&dn=Big%20Buck%20Bunny&tr=udp%3A%2F%2Fx"), "Big Buck Bunny");
+        assert_eq!(source_name("magnet:?xt=urn:btih:ABCDEF0123456789"), "magnet abcdef01");
+        assert_eq!(source_name(" /Users/me/Downloads/debian.torrent "), "debian.torrent");
+        assert_eq!(source_name("https://example.org/a.torrent"), "https://example.org/a.torrent");
     }
 }

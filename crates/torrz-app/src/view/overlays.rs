@@ -6,6 +6,7 @@ use torrz_core::{Command, Ui};
 
 use super::{act, ui};
 use crate::state::{Dialog, Origin, Palette, State, Toast, dispatch, is_torrent_file, palette_items};
+use torrz_core::command::source_name;
 use crate::theme::{self as t, Icon, icon};
 
 fn run(s: &mut State, u: Ui, tx: &mut Tx) -> bool {
@@ -343,10 +344,26 @@ pub fn dialog(s: &State) -> El {
 }
 
 pub fn toast(toast: &Toast) -> El {
+    pill(if toast.ok { t::GREEN } else { t::RED }, toast.text.clone(), !toast.ok)
+}
+
+/// Stands in for the toast while adds are still finding their torrents.
+pub fn adding(sources: &[String]) -> El {
+    let what = match sources {
+        [one] => source_name(one),
+        many => format!("{} torrents", many.len()),
+    };
+    pill(t::AMBER, format!("Looking for {what}…"), false)
+}
+
+/// The rounded note at the foot of the window. An error may run to a second line.
+fn pill(dot: rune::Color, msg: String, wrap: bool) -> El {
+    let msg = text(msg).font(t::BODY).color(t::TEXT).shrink().min_w(0.0);
     el().key("toast").pin(Some(0.0), None, Some(0.0), Some(40.0)).items_center().justify_center().inert().child(
         row()
-            .h(32.0)
+            .min_h(32.0)
             .px(14.0)
+            .py(7.0)
             .gap(8.0)
             .radius(16.0)
             .center_y()
@@ -354,7 +371,7 @@ pub fn toast(toast: &Toast) -> El {
             .fill(t::SHEET)
             .border(1.0, t::WHITE.alpha(0.12))
             .shadow(8.0, 24.0, rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
-            .child(el().size(7.0, 7.0).radius(3.5).fill(if toast.ok { t::GREEN } else { t::RED }))
-            .child(text(toast.text.clone()).font(t::BODY).color(t::TEXT).truncate()),
+            .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+            .child(if wrap { msg.wrap() } else { msg.truncate() }),
     )
 }

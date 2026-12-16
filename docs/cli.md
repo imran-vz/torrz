@@ -124,6 +124,10 @@ Files already in the folder are checked and kept, so adding a torrent you partly
 resumes it. `data` is `{"id": N, "trashed": true|false}`. If the torrent is added but the
 file can't be moved to the Trash, the command still succeeds and the message says why.
 
+A magnet link is only a hash until a peer sends the torrent's details. If none does within
+90 seconds (the torrent is dead, or its trackers can't be reached), the add fails with a
+message that says so, and nothing is added. The window shows "Looking for …" while it waits.
+
 The app reads the path, so give it absolute (or starting with `~/`).
 
 ### `torrz pause <targets…>` and `torrz resume <targets…>` (alias `start`)
@@ -248,7 +252,7 @@ work while it is hidden.
 Everything the window shows, as JSON: the filter, the rows in the table in order, the
 selection, the sort, the search text, the inspector tab, whether the sidebar and inspector
 are open, any open dialog with its fields, the palette with its rows and their command
-lines, the toast, the icon style, and the last twenty log lines.
+lines, the toast, the adds still looking for their torrent (`adding`), the icon style, and the last twenty log lines.
 
 ```json
 {

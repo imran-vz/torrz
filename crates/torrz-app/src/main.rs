@@ -42,6 +42,15 @@ pub fn spec() -> AppSpec<State> {
                 s.palette = Some(state::Palette { query: rune::TextEdit::new("pause"), index: 0 });
             }),
             ("add", |s| s.dialog = state::Dialog::Add { source: rune::TextEdit::new(""), dir: rune::TextEdit::new("~/Downloads"), paused: false, trash: false }),
+            // An add still finding a magnet's torrent, and one that gave up.
+            ("adding", |s| s.adding = vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big%20Buck%20Bunny".into()]),
+            ("add-failed", |s| {
+                s.toast = Some(state::Toast {
+                    text: "couldn't add Big Buck Bunny: no peer sent its details in 90s; it may be dead, or its trackers unreachable".into(),
+                    ok: false,
+                    until: f64::MAX,
+                })
+            }),
             ("watch", |s| s.dialog = state::Dialog::Watch { dir: rune::TextEdit::new("~/Downloads"), trash: true }),
             ("files", |s| {
                 scene_select(s);
@@ -89,6 +98,11 @@ fn scene_select(s: &mut State) {
 /// Runs an engine command off the UI thread, then hands the window its result and a fresh
 /// snapshot. Both the engine thread (clicks) and the socket threads (the CLI) come through here.
 fn run_engine(backend: &Backend, shared: &Shared, handle: &AppHandle<State>, cmd: Command, selected: Vec<u64>, origin: Origin) -> Response {
+    // Finding a magnet's torrent can take a while: the window says so until `finish` clears it.
+    if let Command::Add { source, .. } = &cmd {
+        let source = source.clone();
+        handle.update(move |s: &mut State, _| s.adding.push(source));
+    }
     let resp = backend.exec(&cmd, &selected);
     let detail = shared.selected.lock().unwrap_or_else(|e| e.into_inner()).last().copied();
     let snap = backend.snapshot(detail);
@@ -180,6 +194,17 @@ fn main() {
             .spawn(move || {
                 loop {
                     match jobs_rx.recv_timeout(Duration::from_millis(1000)) {
+                        // An add may spend a minute or more finding a magnet's torrent. It
+                        // runs on its own so clicks and the snapshot keep going meanwhile.
+                        Ok(Job::Run { cmd: cmd @ Command::Add { .. }, selected, origin }) => {
+                            let (backend, shared, handle) = (backend.clone(), shared.clone(), handle.clone());
+                            let spawned = std::thread::Builder::new().name("torrz-add".into()).spawn(move || {
+                                run_engine(&backend, &shared, &handle, cmd, selected, origin);
+                            });
+                            if let Err(e) = spawned {
+                                eprintln!("torrz: couldn't start an add: {e}");
+                            }
+                        }
                         Ok(Job::Run { cmd, selected, origin }) => {
                             run_engine(&backend, &shared, &handle, cmd, selected, origin);
                         }

@@ -373,7 +373,7 @@ impl Backend {
                     std::fs::create_dir_all(d).with_context(|| format!("cannot create {}", d.display()))?;
                 }
                 let dir = dir.map(|d| d.display().to_string());
-                let id = self.engine.add(source, *paused, dir.as_deref(), &extra)?;
+                let id = self.engine.add(source, *paused, dir.as_deref(), &extra).with_context(|| format!("couldn't add {}", crate::command::source_name(source)))?;
                 if let Some(cat) = category
                     && let Some(t) = torrents().into_iter().find(|t| t.id == id)
                 {

@@ -146,6 +146,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(body);
     if let Some(toast) = &s.toast {
         root = root.child(overlays::toast(toast));
+    } else if !s.adding.is_empty() {
+        root = root.child(overlays::adding(&s.adding));
     }
     if !matches!(s.dialog, Dialog::None) {
         root = root.child(overlays::dialog(s));

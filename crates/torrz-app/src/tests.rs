@@ -667,3 +667,23 @@ fn quit_when_done_ignores_downloads_that_stop_without_completing() {
     assert_eq!(rt.shell_request, None);
     assert!(rt.find("torrz ui quit-when-done off").is_none());
 }
+
+#[test]
+fn an_add_still_looking_says_so_and_a_failed_one_says_why() {
+    let mut rt = runtime();
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Gone";
+    rt.update(move |s, _| s.adding.push(magnet.into()));
+    settle(&mut rt);
+    assert!(rt.state.toast.is_none() && rt.find("toast").is_some(), "the pending add shows where the toast goes");
+    assert_eq!(rt.state.ui_json()["adding"][0], magnet);
+
+    // The engine thread's answer: the add gave up.
+    let cmd = Command::Add { source: magnet.into(), paused: false, dir: None, category: None, trash: false };
+    let resp = torrz_core::Response::err("couldn't add Gone: no peer sent its details in 90s; it may be dead, or its trackers unreachable");
+    rt.update(move |s, tx| s.finish(&cmd, &resp, Origin::Ui, tx));
+    settle(&mut rt);
+    assert!(rt.state.adding.is_empty());
+    let toast = rt.state.toast.as_ref().expect("a toast says what happened");
+    assert!(!toast.ok && toast.text.starts_with("couldn't add Gone"), "{}", toast.text);
+    assert!(rt.state.log.back().is_some_and(|l| !l.ok), "the log keeps the failure too");
+}
